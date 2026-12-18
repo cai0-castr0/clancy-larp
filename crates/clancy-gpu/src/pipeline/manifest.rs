@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 165] = [
+const RUNTIME_ONLY: [&str; 166] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -429,6 +429,10 @@ const RUNTIME_ONLY: [&str; 165] = [
     // How many pipelines the driver compiles at once (`super::blobs`):
     // when one is made, not how it is described.
     "CLANCY_COMPILE_LANES",
+    // Whether a device removal strikes the pipelines in the making when the
+    // card stopped inside a list (`super::make`): which pipelines are made
+    // after a removal, not how they are described.
+    "CLANCY_STRIKE_STOPPED_LIST",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

@@ -4143,6 +4143,10 @@ fn note_bad_pipeline(key: &str, shaders: &str, what: Ended) {
 /// 1.9.9): `igc-default64.dll` faulted on one of four threads making pipelines, the device was
 /// removed 60 ms later, and the four were struck; six removals in two minutes, each striking the
 /// pipelines that happened to be in the making with the one that crashed.
+///
+/// A strike needs the removal to be possibly the creation's: where the device-removed data shows
+/// the card stopped inside a list of ours, the pipelines in the making take none
+/// ([`Removal::spares_strikes`]).
 pub(crate) fn removed_while_making() {
     if warm_bad_disabled() || !guard_on() {
         return;
@@ -4151,6 +4155,17 @@ pub(crate) fn removed_while_making() {
         return;
     }
     let making = super::blobs::creating_pipelines();
+    let removal = Removal { making: making.len(), card_stopped: crate::host::card_stopped_in_a_list() };
+    if let Some(why) = removal.spares_strikes(strike_stopped_list()) {
+        let keys: Vec<&str> = making.iter().map(|(key, _)| key.as_str()).collect();
+        tracing::error!(
+            pipelines = making.len(),
+            ?keys,
+            "pipelines: the device was removed with these inside the driver's creation call, and not struck: {why} \
+             (CLANCY_STRIKE_STOPPED_LIST=1: struck as before)"
+        );
+        return;
+    }
     for (key, what) in &making {
         note_bad_pipeline(key, what, Ended::Removal);
     }
@@ -4161,6 +4176,44 @@ pub(crate) fn removed_while_making() {
              (one that is in it in two runs is left out from the next run on)"
         );
     }
+}
+
+/// What was going on at a device removal, for [`removed_while_making`] (no driver fault noted).
+struct Removal {
+    /// Title pipelines inside a creation call when the removal was found.
+    making: usize,
+    /// The list the card stopped inside, by the breadcrumbs ([`crate::host::card_stopped_in_a_list`]).
+    card_stopped: Option<String>,
+}
+
+impl Removal {
+    /// Why the pipelines in the making take no strike (`strike_anyway`:
+    /// `CLANCY_STRIKE_STOPPED_LIST=1`), if they take none: the card stopped inside a list of
+    /// ours, and a pipeline in a creation call is in no list the card runs. #1389 (Arc B570, DRED
+    /// on): the card stopped at command 124 of 179, a dispatch, during the load, and three mesh
+    /// pipelines that had been in the driver for 340 to 500 ms were struck.
+    fn spares_strikes(&self, strike_anyway: bool) -> Option<String> {
+        let at = self.card_stopped.as_deref().filter(|_| !strike_anyway && self.making > 0)?;
+        Some(format!(
+            "the card stopped inside a list of ours ({at}, by the device-removed data), and a pipeline in the \
+             making is in no list the card runs"
+        ))
+    }
+}
+
+/// Whether the pipelines in the making at a removal are struck even when the card stopped inside
+/// a list of ours (`CLANCY_STRIKE_STOPPED_LIST=1`, as before 1.10). Read once.
+fn strike_stopped_list() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_STRIKE_STOPPED_LIST");
+        tracing::info!(
+            on,
+            "pipelines: those in the making at a device removal are struck even when the card stopped inside a \
+             list of ours (CLANCY_STRIKE_STOPPED_LIST)"
+        );
+        on
+    })
 }
 
 /// How long before a removal is found a creation call the driver faulted in may have ended and
@@ -5586,6 +5639,24 @@ mod tests {
         assert_eq!(parse_bad_keys(&format!("{line}\n"), fp), HashSet::from([key.to_owned()]));
         // A translator or driver update tries it again.
         assert!(parse_bad_keys(&line, "0011223344556677").is_empty());
+    }
+
+    /// #1389 (Arc B570, DRED on): the card stopped at command 124 of 179 (a dispatch) with three
+    /// mesh pipelines in the driver; none is struck. With nothing in the breadcrumbs (DRED off,
+    /// or every list ran to its end, as in #1292 and #1341), the strike stays.
+    #[test]
+    fn a_card_stopped_inside_a_list_strikes_none_of_the_pipelines_in_the_making() {
+        let b570 = Removal { making: 3, card_stopped: Some("command 124 of 179 (op 6)".to_owned()) };
+        let why = b570.spares_strikes(false).expect("spared");
+        assert!(why.contains("command 124 of 179 (op 6)"), "{why}");
+        // CLANCY_STRIKE_STOPPED_LIST=1: struck as before.
+        assert_eq!(b570.spares_strikes(true), None);
+        // No breadcrumbs to say where the card was: struck as before.
+        let blind = Removal { making: 3, card_stopped: None };
+        assert_eq!(blind.spares_strikes(false), None);
+        // Nothing in the making: nothing to spare.
+        let none = Removal { making: 0, card_stopped: Some("command 124 of 179 (op 6)".to_owned()) };
+        assert_eq!(none.spares_strikes(false), None);
     }
 
     #[test]
