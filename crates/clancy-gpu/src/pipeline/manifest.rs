@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 159] = [
+const RUNTIME_ONLY: [&str; 160] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -218,6 +218,7 @@ const RUNTIME_ONLY: [&str; 159] = [
     "CLANCY_SESSION_WATCH",
     "CLANCY_RESIDENCY_PRIORITY",
     "CLANCY_RESIDENCY_ALIAS_POOL",
+    "CLANCY_RESIDENCY_VIEW_HEAPS",
     // What the title is told of its memory (`clancy_hle`'s `xmem`) and which
     // of its movies are skipped (`bink`): read by the title's modules, not by
     // pipeline creation or translation.
