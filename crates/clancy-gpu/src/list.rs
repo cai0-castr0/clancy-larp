@@ -2109,6 +2109,31 @@ pub(crate) fn copy_into_block(
             );
         }
     }
+    // Diagnostics: the first item copies said with what the layer knows of
+    // the texture's layout there (a garbled read back is the copy reading a
+    // layout other than the card's).
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 8 {
+            // SAFETY: a live texture.
+            let d = unsafe { texture.GetDesc() };
+            tracing::debug!(
+                "copies back: a readback item's copy of {}x{} f{} flags {:#x} levels {} subresource {subresource}: \
+                 layout after the lists submitted before {:?}, at the copy {:?}, the layer's own texture (resting \
+                 state) {:?}; from RENDER_TARGET {from_rt}",
+                d.Width,
+                d.Height,
+                d.Format.0,
+                d.Flags.0,
+                d.MipLevels,
+                copy.layout_of(subresource),
+                list.layout_of_now(&copy, subresource),
+                copy.rest(),
+            );
+        }
+    }
     let bracket = if copy.rest().is_none() {
         match copy_bracket(copy_layout(list.layout_of_now(&copy, subresource), from_rt)) {
             CopyBracket::Invalid => return false,
