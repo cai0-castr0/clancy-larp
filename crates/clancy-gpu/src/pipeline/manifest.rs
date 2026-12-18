@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 155] = [
+const RUNTIME_ONLY: [&str; 156] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_OPTION_SCRIPT",
@@ -404,6 +404,10 @@ const RUNTIME_ONLY: [&str; 155] = [
     // Whether the phone photo readers read an item's block at its row pitch
     // (`apps/clancy` `copyback`): CPU reads, not pipelines.
     "CLANCY_PHOTO_LAYOUT",
+    // Whether the phone photo's readback copy is bracketed from
+    // RENDER_TARGET (`crate::list` `copy_into_block`): barriers in a list,
+    // not pipelines.
+    "CLANCY_PHOTO_COPY_FROM_RT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
