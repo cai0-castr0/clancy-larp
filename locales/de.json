@@ -584,6 +584,7 @@
         "status.upscaler_change_refused": "{0} konnte während des Spiels nicht erstellt werden; der vorige Upscaler läuft bis zum nächsten Start weiter.",
         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
         "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
+        "status.waits_title_steady": "Wartet, bis das Spiel läuft (kein Ladebildschirm), dann Frame-Reset.",
         "status.xess_choose": "Die Intel-XeSS-Bildgenerierung wird im Launcher gewählt, bevor das Spiel startet: Quality → Frame generation (vorher auf der Seite Game herunterladen).",
         "status.xess_on": "Intel XeSS {0} {1}x erzeugt Bilder (im Launcher gewählt). Zum Ändern oder Ausschalten das Spiel schließen und im Launcher etwas anderes wählen: Quality → Frame generation.",
         "status.xess_waiting": "Intel-XeSS-Bildgenerierung ist an (im Launcher gewählt) und wartet auf die Bilder des Upscalers. Zum Ändern das Spiel schließen und im Launcher etwas anderes wählen."

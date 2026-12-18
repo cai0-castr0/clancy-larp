@@ -583,6 +583,7 @@
         "status.upscaler_change_refused": "遊戲中無法建立 {0}；先前的超解析度會一直使用到下次啟動。",
         "status.upscaler_missing": "{0} 不可用：{1}。",
         "status.waits_frame_reset": "等待遊戲幀重置。",
+        "status.waits_title_steady": "等待遊戲進入遊玩狀態(無載入畫面)後再進行幀重置。",
         "status.xess_choose": "Intel XeSS 畫格生成需在啟動器中、開啟遊戲之前選擇：Quality → Frame generation（先在 Game 頁面下載）。",
         "status.xess_on": "Intel XeSS {0} {1}x 正在生成畫格（在啟動器中選擇）。如需更改或關閉，請關閉遊戲並在啟動器中選擇其他選項：Quality → Frame generation。",
         "status.xess_waiting": "Intel XeSS 畫格生成已開啟（在啟動器中選擇），正在等待超解析度的畫格。如需更改，請關閉遊戲並在啟動器中選擇其他選項。"

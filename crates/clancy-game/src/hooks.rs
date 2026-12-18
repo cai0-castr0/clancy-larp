@@ -405,8 +405,16 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
-    /// What is said of the title's state at each frame reset.
+    /// The title's state around its frame reset: said at each reset, and
+    /// read before the layer raises the request (only while it is steady).
     pub reset_watch: ResetWatch,
+    /// The frame reset's pass callback (`+0x577d3c0`, the 40th callback,
+    /// `+0x335a6e0`, ends with a jump to it; the renderer's second init
+    /// calls it once): it takes nothing and its result is not used, and it
+    /// makes the pass's four states and one object from the render target
+    /// and the effect of [`ResetWatch`], reading through both. Guarded at
+    /// its entry (`clancy_gpu::dlss::pass_states_may_remake`).
+    pub pass_states: Function,
 }
 
 /// Offsets in the image of what the layer says at each of the title's
@@ -1991,6 +1999,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             target: 0x7B9_7610,
             target_made: 0x7B9_77B0,
             effect: 0x861_5FE8,
+        },
+        pass_states: Function {
+            rva: 0x577_D3C0,
+            // push r14, rsi, rdi, rbp.
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55],
+            rip_relative: &[],
         },
     }),
     // sub rsp, 28h; mov dl, 1.
