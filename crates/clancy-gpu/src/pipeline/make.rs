@@ -250,7 +250,7 @@ impl Pending {
             done.notify_all();
             return;
         }
-        super::blobs::pipeline_key(&self.key);
+        let _key = super::blobs::pipeline_key_while(&self.key);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -4027,30 +4027,28 @@ fn note_bad_pipeline(key: &str, shaders: &str, what: Ended) {
 /// B580's driver removes the device while it compiles a mesh pipeline (#1151, #1154: eight or
 /// nine of them in the driver, two of them the same in both reports); a strike for each, and a
 /// second removal with the same one in the making leaves it out from the run after, which is
-/// what lets the run get past the load. A pipeline made by a title thread is not among them
-/// (only the workers' are noted).
+/// what lets the run get past the load. Those title threads make (in play) are noted as the
+/// workers' are: what each creation call is for is kept with the call (`super::blobs`). Before,
+/// the workers' jobs were read under a lock tried once, which the workers that the removal failed
+/// all take as they end their jobs: #1345 (B580, twelve mesh pipelines on twelve workers in the
+/// driver at the removal) noted none.
+///
+/// Where the driver faulted inside one of those creation calls (its compiler crashed on that
+/// thread, `super::blobs::driver_faults`), that pipeline alone is noted, and left out from the
+/// next run on at once ([`fault_line`]); the others in the making are not struck. #1343 (Arc B580,
+/// 1.9.9): `igc-default64.dll` faulted on one of four threads making pipelines, the device was
+/// removed 60 ms later, and the four were struck; six removals in two minutes, each striking the
+/// pipelines that happened to be in the making with the one that crashed.
 pub(crate) fn removed_while_making() {
     if warm_bad_disabled() || !guard_on() {
         return;
     }
-    let creating = super::blobs::creating_threads();
-    // Not waited for: the lock is held for a moment by a worker as it begins or ends a pipeline.
-    let jobs = match ACTIVE_JOBS.try_lock() {
-        Ok(jobs) => jobs,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return,
-    };
-    let making: Vec<Arc<Pending>> = jobs
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, job)| {
-            let thread = ACTIVE_THREADS.get(slot)?.load(Ordering::Relaxed);
-            job.as_ref().filter(|_| thread != 0 && creating.contains(&thread)).cloned()
-        })
-        .collect();
-    drop(jobs);
-    for p in &making {
-        note_bad_pipeline(&p.key, &format!("{:?}", p.shaders), Ended::Removal);
+    if removed_after_driver_fault() {
+        return;
+    }
+    let making = super::blobs::creating_pipelines();
+    for (key, what) in &making {
+        note_bad_pipeline(key, what, Ended::Removal);
     }
     if !making.is_empty() {
         tracing::error!(
@@ -4059,6 +4057,60 @@ pub(crate) fn removed_while_making() {
              (one that is in it in two runs is left out from the next run on)"
         );
     }
+}
+
+/// How long before a removal is found a creation call the driver faulted in may have ended and
+/// still be taken for its cause ([`removed_after_driver_fault`]): #1343 found the removal 60 ms
+/// after the fault.
+const FAULT_BEFORE_REMOVAL_US: u64 = 5_000_000;
+
+/// For [`removed_while_making`]: the pipelines whose creation the driver faulted in shortly
+/// before the removal was found are noted in `warm-bad.txt`, each left out from the next run on;
+/// true if there was one (the others in the making are then not struck).
+fn removed_after_driver_fault() -> bool {
+    let faults = super::blobs::driver_faults(FAULT_BEFORE_REMOVAL_US);
+    if faults.is_empty() {
+        return false;
+    }
+    let fingerprint = warm_fingerprint();
+    let dir = super::blobs::dir();
+    let mut noted = 0usize;
+    for f in &faults {
+        tracing::error!(
+            thread = f.thread,
+            at = %f.at,
+            pipeline = %f.key,
+            creation = %f.name,
+            "pipelines: the driver faulted inside this pipeline's creation call before the device was removed"
+        );
+        if f.key.is_empty() {
+            continue;
+        }
+        bad_keys(|keys| keys.insert(f.key.clone()));
+        if let Some(dir) = dir {
+            let path = dir.join(WARM_BAD_FILE);
+            if let Err(e) = append_line(&path, &fault_line(&f.key, &fingerprint, &f.at, &f.name)) {
+                tracing::warn!(error = %e, path = %path.display(), "pipelines: the crash could not be noted for later runs");
+            }
+        }
+        noted += 1;
+    }
+    if noted == 0 {
+        return false;
+    }
+    tracing::error!(
+        pipelines = noted,
+        "pipelines: the device was removed after the driver faulted making these; noted in {WARM_BAD_FILE} and \
+         left out from the next run on (the others in the making are not struck; CLANCY_COMPILER_GUARD=0: not noted)"
+    );
+    true
+}
+
+/// The `warm-bad.txt` entry of `key`'s pipeline, whose creation the driver faulted in (`at`,
+/// module+offset; `what`: its blob's name and shaders) before the device was removed: an entry at
+/// once, not a strike ([`bad_line`]): the fault was on the thread making it.
+fn fault_line(key: &str, fingerprint: &str, at: &str, what: &str) -> String {
+    format_bad_entry(key, fingerprint, &format!("the driver faulted making it at {at}: {what}"))
 }
 
 /// Appends `line` to the list at `path` on a line of its own, in one write. A run that ended
@@ -4112,7 +4164,7 @@ fn is_bad_key(key: &str) -> bool {
 
 /// Whether the driver's compiler crashes are caught
 /// (`CLANCY_COMPILER_GUARD=0`: not).
-fn guard_on() -> bool {
+pub(super) fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("CLANCY_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
 }
@@ -4134,9 +4186,6 @@ static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
-/// Per worker slot: the Windows id of the thread that is making a pipeline there now (0: none),
-/// to tell which of them are inside the driver's creation call ([`removed_while_making`]).
-static ACTIVE_THREADS: [std::sync::atomic::AtomicU32; MAX_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; MAX_SLOTS];
 /// The event the handler signals (a Win32 handle).
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 /// What each slot's worker is making. Never locked by the handler.
@@ -4162,7 +4211,6 @@ impl Compile {
                 jobs.resize(MAX_SLOTS, None);
             }
             jobs[slot] = Some(p.clone());
-            ACTIVE_THREADS[slot].store(crate::host::thread_id(), Ordering::Relaxed);
             COMPILING.set(true);
         }
         Compile { slot }
@@ -4172,7 +4220,6 @@ impl Compile {
 impl Drop for Compile {
     fn drop(&mut self) {
         if COMPILING.replace(false) && self.slot < MAX_SLOTS {
-            ACTIVE_THREADS[self.slot].store(0, Ordering::Relaxed);
             let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = jobs.get_mut(self.slot) {
                 *job = None;
@@ -5415,6 +5462,26 @@ mod tests {
         assert_eq!(crash, format!("# strike {key} fp={fp} ended the compiler once: {shaders}"));
         let twice = bad_line(&format!("{crash}\n"), key, fp, shaders, Ended::Compiler);
         assert_eq!(twice, format!("{key} fp={fp} ended the compiler in two runs: {shaders}"));
+    }
+
+    /// #1343: the driver's compiler faulted on the thread making one of four pipelines; that one
+    /// is an entry at once (left out from the next run on), with no strike before it.
+    #[test]
+    fn a_pipeline_the_driver_faulted_making_is_left_out_at_once() {
+        let key = "4bcf1876a1e6ad513b11de8b495e6abc";
+        let fp = "8899aabbccddeeff";
+        let line = fault_line(
+            key,
+            fp,
+            "igc-default64.dll+0x79341f",
+            "4bcf1876a1e6ad51 [vertex 0260409b066ffdbe, pixel 3035313d3adefa69]",
+        );
+        assert!(!line.starts_with('#'), "{line}");
+        assert_eq!(line.split(' ').next(), Some(key));
+        assert!(line.contains("the driver faulted making it at igc-default64.dll+0x79341f"), "{line}");
+        assert_eq!(parse_bad_keys(&format!("{line}\n"), fp), HashSet::from([key.to_owned()]));
+        // A translator or driver update tries it again.
+        assert!(parse_bad_keys(&line, "0011223344556677").is_empty());
     }
 
     #[test]
