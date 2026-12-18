@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 165] = [
+const RUNTIME_ONLY: [&str; 166] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -426,6 +426,10 @@ const RUNTIME_ONLY: [&str; 165] = [
     // (`crate::cardmem`): how much card memory is used, not how a pipeline
     // is made.
     "CLANCY_VRAM_MARGIN_MB",
+    // The card's memory reserved for the process on a small card
+    // (`crate::cardmem`): what the system keeps for it, not how a pipeline
+    // is made.
+    "CLANCY_VRAM_RESERVE",
     // How many pipelines the driver compiles at once (`super::blobs`):
     // when one is made, not how it is described.
     "CLANCY_COMPILE_LANES",
