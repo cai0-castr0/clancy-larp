@@ -583,7 +583,14 @@ code came from:
   (emit/lower.rs waterfall_minimum, shape); from commit 4a7c61ec5 by Logan
   (#169), a loop that a lane mask a counted compare clears ends counted as
   ending at that pass, without the iteration limit (emit/counted.rs
-  mask_terminated_passes, MaskEval).
+  mask_terminated_passes, MaskEval); from commit 0e1f86490 by Sergey
+  Aksenov and commit 06d3fbab8 by gamingwithhomie (#6847), a raw view's
+  bytes 4, 8 or 12 bytes into a unit of the heap view named by their place in
+  the table word and read so by the translation, in place of a view made at
+  each bind, not on RDNA 2, behind CLANCY_HEAP_BYTES_PLACE (emit/shader.rs
+  BYTES_PLACE, emit/lower.rs heap_bytes, listed_shift; crates/clancy-gpu/
+  src/descriptor/host.rs heap_bytes, heap_offset, placed_units; draw.rs
+  bytes_word, bytes_placed).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

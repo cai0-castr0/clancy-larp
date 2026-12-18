@@ -161,6 +161,14 @@ pub fn host_is_amd_now() -> bool {
     lower::host_is_amd()
 }
 
+/// Whether translations read the place of a heap word's bytes ([`BYTES_PLACE`]) and the host
+/// may name bytes by it: on AMD hosts that are not RDNA 2, as the device was told when it was
+/// made. An RX 6000 card keeps its translations as they were (its driver's compiler cannot be
+/// tried here).
+pub fn reads_bytes_place() -> bool {
+    lower::host_is_amd() && !lower::host_rdna2()
+}
+
 pub use lower::{
     bvh_fences_enabled, clamp_hdr_enabled, coherent_views_enabled, heap_first_lane, heap_first_lane_enabled,
     heap_nonuniform_programs, host_float_bits, host_nvidia, host_uses_wave32, ps_keep_waterfall, quad_live_on,
@@ -168,7 +176,7 @@ pub use lower::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, memory_pages, memory_pages_for, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, memory_pages, memory_pages_for, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, SLOT_STRIDE_CBV, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };

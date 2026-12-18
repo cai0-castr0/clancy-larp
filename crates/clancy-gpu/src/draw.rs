@@ -6577,7 +6577,7 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k), entry_kind(e))) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
@@ -6737,7 +6737,7 @@ impl State {
     ) {
         use crate::tablefill::{self, N};
         let found = if was_bytes {
-            bytes_word(list, host, handle)
+            bytes_word(list, host, handle, entry_kind(old))
         } else {
             self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
@@ -8224,22 +8224,56 @@ fn entry_kind(entry: u32) -> ResourceType {
     }
 }
 
-/// The word of the table entry at `handle` if its record carries bytes of
-/// the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
-/// the heap view (`clancy_shader::emit::BYTES_IN_HEAP`), and the list's
-/// read of them noted, as for a table's constants ([`table_constants`]):
-/// they are complete before the list is closed, and its submission goes
-/// behind their copies. No view is made and nothing is held; the word
-/// stands while the list does. None for any other record, and for bytes the
-/// heap view does not show on 16 bytes (or with no heap view): that entry
-/// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+/// The word of the table entry at `handle`, made readable as `kind`, if its
+/// record carries bytes of the fed heap
+/// (`crate::descriptor::stage::carried_bytes`): their place in the heap view
+/// (`clancy_shader::emit::BYTES_IN_HEAP`), and the list's read of them
+/// noted, as for a table's constants ([`table_constants`]): they are
+/// complete before the list is closed, and its submission goes behind their
+/// copies. No view is made and nothing is held; the word stands while the
+/// list does. None for any other record, and for bytes the heap view does
+/// not show on 16 bytes, or on 4 at an SRV entry where [`bytes_placed`]
+/// (or with no heap view): that entry is a view like any other.
+fn bytes_word(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    handle: u64,
+    kind: ResourceType,
+) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
-    let units = host.heap_view(at, len)?;
+    // Translated programs read the place of a word's bytes at raw views, on AMD hosts (not RDNA 2).
+    let named = if kind == ResourceType::Srv && bytes_placed() {
+        host.heap_bytes(at, len)?
+    } else {
+        host.heap_view(at, len)?
+    };
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
-    Some(clancy_shader::emit::BYTES_IN_HEAP | units)
+    Some(clancy_shader::emit::BYTES_IN_HEAP | named)
+}
+
+/// Whether a list names a raw view's bytes that begin 4, 8 or 12 bytes into a
+/// unit of 16 of the heap view by their place (`clancy_shader::emit::BYTES_PLACE`)
+/// in place of a view made at each bind: on AMD hosts that are not RDNA 2, whose
+/// translations read it (the translator's own word, `reads_bytes_place`, so the
+/// two always agree), unless `CLANCY_HEAP_BYTES_PLACE=0`. Read once, said once.
+fn bytes_placed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let amd = clancy_shader::emit::reads_bytes_place();
+        // (on by default: unset, or any word but an off one)
+        let on = amd
+            && (std::env::var_os("CLANCY_HEAP_BYTES_PLACE").is_none() || clancy_core::switch::on("CLANCY_HEAP_BYTES_PLACE"));
+        if amd {
+            tracing::info!(
+                on,
+                "descriptor tables: raw views' bytes 4, 8 or 12 bytes into a unit of 16 named by their place \
+                 (CLANCY_HEAP_BYTES_PLACE)"
+            );
+        }
+        on
+    })
 }
 
 /// A list's entry (its index and class) with what a walk found: what its

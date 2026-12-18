@@ -1406,6 +1406,21 @@ impl HostHeap {
     /// view, in units of 16 bytes, if they lie in it on 16 bytes: what a
     /// list's dword names with `clancy_shader::emit::CONSTANTS_IN_HEAP`
     /// or `BYTES_IN_HEAP`.
+    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+        let at = self.heap_offset(address, size)?;
+        at.is_multiple_of(16).then(|| (at / 16) as u32)
+    }
+
+    /// [`Self::heap_view`] of a raw view's bytes on any 4 bytes: the bits of
+    /// a list's dword under `clancy_shader::emit::BYTES_IN_HEAP`, its units
+    /// of 16 bytes and its place (`BYTES_PLACE`), as the translation reads
+    /// them on AMD hosts.
+    pub(crate) fn heap_bytes(&self, address: u64, size: u32) -> Option<u32> {
+        placed_units(self.heap_offset(address, size)?)
+    }
+
+    /// The byte at which the `size` bytes at title address `address` begin
+    /// in the heap view, if they lie in it.
     ///
     /// The heap view is a raw view of the title's graphics heap fed in the
     /// card's memory (`crate::heapfeed`: its card buffer, from the heap's
@@ -1416,13 +1431,11 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
-    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+    fn heap_offset(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
-        let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
-        };
+        let within =
+            |start: u64, end: u64| (address >= start && address + u64::from(size) <= end).then(|| address - start);
         // (The end is stored last: with it, the start is there.)
         let end = range[1].load(Acquire);
         let start = range[0].load(Acquire);
@@ -4928,9 +4941,38 @@ fn give_back<T>(
     old
 }
 
+/// The bits under `clancy_shader::emit::BYTES_IN_HEAP` of a list's dword for
+/// bytes `at` bytes into the heap view, if `at` is on 4 bytes: its units of
+/// 16 bytes, and in `BYTES_PLACE` its steps of 4 bytes into the first.
+fn placed_units(at: u64) -> Option<u32> {
+    let place = clancy_shader::emit::BYTES_PLACE;
+    at.is_multiple_of(4).then(|| (at / 16) as u32 | ((at % 16 / 4) as u32) << place.trailing_zeros())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_words_name_bytes_on_4_bytes_as_shaders_read_them() {
+        // How translated programs read a heap word's bytes on AMD hosts (`heap_bytes` in
+        // clancy-shader's `emit::lower`): `word << 4 | (word >> 26 & 0xC)`.
+        let read = |word: u32| word << 4 | (word >> 26 & 0xC);
+        for at in [0u64, 4, 8, 12, 16, 20, 28, 0x1230, 0x123c, 0x7ffe_fffc] {
+            let units = placed_units(at).unwrap_or_else(|| panic!("{at:#x} is on 4 bytes"));
+            let word = clancy_shader::emit::BYTES_IN_HEAP | units;
+            assert_eq!(u64::from(read(word)), at, "word {word:#010x} for byte {at:#x}");
+            assert_eq!(units & 0x0fff_ffff, (at / 16) as u32, "units of byte {at:#x}");
+            // A word on 16 bytes is the one every host reads (no place).
+            if at % 16 == 0 {
+                assert_eq!(units & clancy_shader::emit::BYTES_PLACE, 0);
+            }
+        }
+        assert_eq!(placed_units(0x18), Some(2 << 28 | 1));
+        for at in [1u64, 2, 6, 0x1232] {
+            assert_eq!(placed_units(at), None, "byte {at:#x} is off 4");
+        }
+    }
 
     /// A host heap's making is said with its size, the card's use around it and the heaps alive.
     #[test]

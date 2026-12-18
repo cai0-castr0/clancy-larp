@@ -12202,13 +12202,34 @@ impl<'a> Lower<'a> {
     /// through a table's list, the offset of its bytes in the heap view
     /// where the word names them there ([`Self::in_heap`]), as the raw
     /// handle of [`Self::listed`] is then the heap view's.
+    ///
+    /// On AMD hosts that are not RDNA 2 the offset is [`Self::heap_bytes`]': the host names
+    /// there bytes that begin 4, 8 or 12 bytes into a unit of 16 too
+    /// ([`super::shader::BYTES_PLACE`], [`super::reads_bytes_place`]).
     fn listed_shift(&mut self, src: &Source, index: V) -> V {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
+        let offset = if super::reads_bytes_place() { self.heap_bytes(index) } else { offset };
         let shift = self.shift_at(index);
         self.s.m.select(self.cur, in_heap, offset, shift)
+    }
+
+    /// The byte at which the bytes a [`super::shader::BYTES_IN_HEAP`] word `entry` names begin
+    /// in the heap view, in the current block: its units of 16 bytes and its steps of 4 bytes
+    /// ([`super::shader::BYTES_PLACE`]), `entry << 4 | (entry >> 26 & 0xC)`.
+    fn heap_bytes(&mut self, entry: V) -> V {
+        // The place's steps land on bits 2 and 3; the units' shift drops the flag and the place.
+        const PLACE_AT: u32 = super::shader::BYTES_PLACE.trailing_zeros() - 2;
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let units = self.s.m.bin(c, Bin::Shl, entry, four);
+        let at = self.s.m.i32(PLACE_AT);
+        let high = self.s.m.bin(c, Bin::LShr, entry, at);
+        let mask = self.s.m.i32(super::shader::BYTES_PLACE >> PLACE_AT);
+        let place = self.s.m.bin(c, Bin::And, high, mask);
+        self.s.m.bin(c, Bin::Or, units, place)
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -18670,6 +18691,60 @@ mod int_image_load_tests {
         });
         assert_ne!(flow.wave, 0, "no wave minimum");
         flow
+    }
+
+    /// The binary operations of `dxil`'s function with a constant second operand: (LLVM's opcode,
+    /// the constant).
+    fn constant_operations(dxil: &[u8]) -> Vec<(u64, u64)> {
+        let mut integers = std::collections::HashMap::new();
+        let mut found = Vec::new();
+        let mut id = 0;
+        dxil_records(dxil, |block, code, ops| match (block, code) {
+            (Some(8), 7 | 8) => id += 1,
+            (Some(11), 1) => {}
+            (Some(11), 4) => {
+                // (a signed VBR: a positive value as value << 1)
+                integers.insert(id, ops[0] >> 1);
+                id += 1;
+            }
+            (Some(11), _) => id += 1,
+            (Some(12), 1 | 10 | 11) => {}
+            (Some(12), _) => {
+                if code == 2
+                    && let Some(&k) = integers.get(&(id - ops[1]))
+                {
+                    found.push((ops[2], k));
+                }
+                id += 1;
+            }
+            _ => {}
+        });
+        found
+    }
+
+    #[test]
+    fn a_heap_words_place_is_read_at_raw_views_on_amd_but_rdna_2_only() {
+        // The program's raw store through the table's view at s[8:11] takes the byte its bytes
+        // begin at from the word: on AMD (not RDNA 2) `word << 4 | (word >> 26 & 0xC)`, elsewhere
+        // `word << 4`.
+        const LSHR: u64 = 8;
+        const AND: u64 = 10;
+        let native = image_program(&[]);
+        let ops = |amd: bool| {
+            on_host(amd, || {
+                let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+                constant_operations(&lower_image_program(&native, &p).dxil)
+            })
+        };
+        let (amd, other) = (ops(true), ops(false));
+        assert!(amd.contains(&(LSHR, 26)) && amd.contains(&(AND, 0xC)), "{amd:?}");
+        assert!(!other.contains(&(LSHR, 26)) && !other.contains(&(AND, 0xC)), "{other:?}");
+        // The word's bits as the host writes them (`clancy-gpu` placed_units) give the byte back.
+        let read = |word: u32| word << 4 | (word >> (super::super::shader::BYTES_PLACE.trailing_zeros() - 2) & 0xC);
+        for at in [0u32, 4, 8, 12, 16, 0x1234_5678 & !3] {
+            let word = super::super::shader::BYTES_IN_HEAP | at / 16 | (at % 16 / 4) << 28;
+            assert_eq!(read(word), at, "{at:#x}");
+        }
     }
 
     #[test]
