@@ -2026,13 +2026,15 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
 /// ([`Host::video_memory_groups`]), in the words of the memory account's
 /// line (`crate::hostmem`).
 fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
+    let reserved = own[3] >> 20;
     format!(
         "  card memory, the system's count: the card's own in use {} MB of a budget of {} MB, the PC's shared with the \
-         card in use {} MB of {} MB",
+         card in use {} MB of {} MB{}",
         own[1] >> 20,
         own[0] >> 20,
         shared[1] >> 20,
         shared[0] >> 20,
+        if reserved == 0 { String::new() } else { format!("; {reserved} MB of the card's own reserved") },
     )
 }
 
@@ -18048,6 +18050,12 @@ mod meter_tests {
             "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
              shared with the card in use 312 MB of 15000 MB"
         );
+        // With the card's memory reserved, the reservation after it.
+        assert_eq!(
+            card_memory_line([[mb(7_300), mb(6_900), mb(3_650), mb(7_178)], [mb(15_000), mb(312), 3, 4]]),
+            "  card memory, the system's count: the card's own in use 6900 MB of a budget of 7300 MB, the PC's \
+             shared with the card in use 312 MB of 15000 MB; 7178 MB of the card's own reserved"
+        );
     }
 
     #[test]
@@ -19022,8 +19030,9 @@ impl Host {
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
         // the first world frame in seven runs, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // seconds later, was the first to show it, with nothing reserved
+        // and the swap chain made once, at the start. A small card now
+        // reserves its memory, `crate::cardmem` reserve_look.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -19166,7 +19175,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved (on a small card, `crate::cardmem` reserve_look).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -19184,6 +19193,17 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Asks the system to keep `bytes` of the card's own memory for this process
+    /// (`IDXGIAdapter3::SetVideoMemoryReservation`; `crate::cardmem` reserve_look): the least it
+    /// holds the process's budget at, and what it moves to the PC's memory last. 0 gives it back.
+    pub(crate) fn reserve_video_memory(&self, bytes: u64) -> windows::core::Result<()> {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return Err(windows::Win32::Foundation::E_NOINTERFACE.into());
+        };
+        // SAFETY: a live adapter, its first node and the card's own memory group.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.

@@ -599,6 +599,15 @@ code came from:
   BYTES_PLACE, emit/lower.rs heap_bytes, listed_shift; crates/clancy-gpu/
   src/descriptor/host.rs heap_bytes, heap_offset, placed_units; draw.rs
   bytes_word, bytes_placed).
+- devGiancarloP (Giancarlo Pereira, https://github.com/devGiancarloP), pull
+  request #1403 of this repository (https://github.com/ka1qux/clancy-larp),
+  in 1.10: from commit eac186e1, the card's own memory reserved for the
+  process through SetVideoMemoryReservation, at most what the system can
+  reserve and set again when it moves by 32 MB, on by default on cards under
+  10 GiB of their own memory or of --card-budget, behind CLANCY_VRAM_RESERVE
+  (crates/clancy-gpu/src/cardmem.rs reserve_look, reserve_target,
+  reserve_due; src/host.rs reserve_video_memory). The rest of that request's
+  8 GB guard was not taken.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

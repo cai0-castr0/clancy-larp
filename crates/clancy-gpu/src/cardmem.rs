@@ -193,11 +193,7 @@ fn small_margin() {
         return;
     }
     let Some(host) = crate::host::host_if_initialized() else { return };
-    let mut memory = host.adapter_memory();
-    let named = asked();
-    if named != 0 && (memory == 0 || named < memory) {
-        memory = named;
-    }
+    let memory = card_memory_of(host.adapter_memory(), asked());
     let set = std::env::var("CLANCY_VRAM_MARGIN_MB").ok();
     let margin = small_margin_for(memory, set.as_deref());
     SETTLED.get_or_init(|| {
@@ -329,6 +325,7 @@ fn look() -> (Option<Figures>, u64) {
     }
     let looked = (l.figures, l.heaps);
     drop(l);
+    reserve_look(host, looked.0);
     // Heaps given back with the look let go of: the other callers of this frame need not wait.
     if crate::texheap::keep_empty_on() {
         let block = crate::texheap::block();
@@ -456,6 +453,159 @@ pub(crate) fn trim_spill() {
     if SPILL_TRIM.load(Relaxed) && SPILL_TRIM.swap(false, std::sync::atomic::Ordering::AcqRel) {
         let gone = crate::heaps::let_go_empty_card_spares();
         tracing::info!(gone, "card memory: past the budget, empty spare card heaps let go (CLANCY_SPILL_GUARD)");
+    }
+}
+
+/// `CLANCY_VRAM_RESERVE` (on on a small card, [`reserve_for`]; `0` turns it off, `1` on for any
+/// card with memory of its own): the process asks the system to keep the card's memory it uses,
+/// up to the layer's budget, as its own (`IDXGIAdapter3::SetVideoMemoryReservation`,
+/// `Host::reserve_video_memory`). The reservation is the least the system holds the process's
+/// budget at, and memory under it is the last it moves to the PC's when the card is wanted by
+/// others. On an 8 GB card a spike past the budget left the frames 30-50% slower until the
+/// title was started again, with the use back under the budget; the reservation tells the
+/// system how much of the card the title cannot do without.
+///
+/// The amount is [`reserve_target`], asked again at most once every [`RESERVE_EVERY`] at a
+/// look, and set again when it moved by [`RESERVE_STEP`] or the system holds less
+/// ([`reserve_due`]). Nothing of the picture or the pipelines changes.
+fn reserve_on(host: &crate::host::Host) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let memory = card_memory_of(host.adapter_memory(), asked());
+    let set = std::env::var("CLANCY_VRAM_RESERVE").ok();
+    let uma = host.uma();
+    let on = reserve_for(set.as_deref(), uma, memory);
+    *ON.get_or_init(|| {
+        tracing::info!(
+            on,
+            card_mb = memory >> 20,
+            integrated = ?uma,
+            "card memory: the card's memory reserved for this process on cards under {} MB of their own or of \
+             --card-budget (CLANCY_VRAM_RESERVE={})",
+            SMALL_CARD >> 20,
+            set.as_deref().map_or("unset", str::trim)
+        );
+        on
+    })
+}
+
+/// Whether the reservation is made ([`reserve_on`]) with `CLANCY_VRAM_RESERVE` `asked`, on a
+/// card whose memory is the PC's (`uma`: `Some(true)`, an integrated GPU, never; `None`, not
+/// known, only when asked) and with `memory` bytes of its own (or the launch's lower budget,
+/// [`card_memory_of`]; 0: not known). `0` (or `off`, `false`, `no`) off, `1` (or `on`, `true`,
+/// `yes`) on; else (`auto`, unset) on a small card, under [`SMALL_CARD`]: 4, 6 and 8 GB cards and
+/// a `--card-budget` under 10 GiB, not 12 or 16 GB ones.
+fn reserve_for(asked: Option<&str>, uma: Option<bool>, memory: u64) -> bool {
+    let asked = asked.map(|v| v.trim().to_ascii_lowercase());
+    match asked.as_deref() {
+        _ if uma == Some(true) => false,
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => uma == Some(false) && memory != 0 && memory < SMALL_CARD,
+    }
+}
+
+/// How often the reservation is looked at ([`reserve_look`]): the system's figures move by the
+/// second, and each look asks the system once more.
+const RESERVE_EVERY: Duration = Duration::from_secs(1);
+/// The change that sets the reservation again ([`reserve_due`]).
+const RESERVE_STEP: u64 = 32 << 20;
+/// A change of the reservation said at info; smaller ones at debug.
+const RESERVE_SAID: u64 = 256 << 20;
+/// Refusals in a row after which the reservation is not asked again.
+const RESERVE_TRIES: u32 = 5;
+
+/// What to reserve: the layer's `budget` (the system's, or the launch's where lower), at most
+/// what the system says it can reserve (`available`; asking past it is refused). What it holds
+/// for the process already (`current`) counts as can be reserved: should the system count its
+/// room net of the process's own reservation, the room it gives after one is set does not take
+/// the next one down.
+fn reserve_target(available: u64, current: u64, budget: u64) -> u64 {
+    available.max(current).min(budget)
+}
+
+/// Whether the reservation is set again for `target`: none set yet (`set`), the target moved by
+/// [`RESERVE_STEP`] since it was set, or the system holds less than the target by that much
+/// (`current`). A target of 0 (nothing can be reserved) leaves what is held.
+fn reserve_due(target: u64, set: Option<u64>, current: u64) -> bool {
+    target != 0
+        && set.is_none_or(|s| s.abs_diff(target) >= RESERVE_STEP || current.saturating_add(RESERVE_STEP) < target)
+}
+
+/// The line of a reservation of `target` bytes set: what the system then holds (`now`), what it
+/// could reserve, the layer's and the system's budgets, and what was held before.
+fn reserve_line(target: u64, now: u64, available: u64, budget: u64, system: u64, before: u64) -> String {
+    format!(
+        "card memory: {} MB of the card's own reserved for this process (CLANCY_VRAM_RESERVE): asked {} MB, the \
+         system could reserve {} MB, budget {} MB (the system's {} MB), held before {} MB",
+        now >> 20,
+        target >> 20,
+        available >> 20,
+        budget >> 20,
+        system >> 20,
+        before >> 20
+    )
+}
+
+/// The reservation's state ([`reserve_look`]).
+struct Reservation {
+    /// The last look at it.
+    at: Option<Instant>,
+    /// What was last set.
+    set: Option<u64>,
+    /// Refusals in a row.
+    refused: u32,
+}
+
+static RESERVATION: Mutex<Reservation> = Mutex::new(Reservation { at: None, set: None, refused: 0 });
+
+/// The reservation's look ([`reserve_on`]), after the look with its `figures`, outside its lock;
+/// a caller that finds another in it goes on.
+fn reserve_look(host: &crate::host::Host, figures: Option<Figures>) {
+    let Some(f) = figures else { return };
+    if !reserve_on(host) {
+        return;
+    }
+    let mut r = match RESERVATION.try_lock() {
+        Ok(r) => r,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if r.refused >= RESERVE_TRIES || r.at.is_some_and(|at| at.elapsed() < RESERVE_EVERY) {
+        return;
+    }
+    r.at = Some(Instant::now());
+    let Some([[_, _, available, current], _]) = host.video_memory_groups() else { return };
+    let target = reserve_target(available, current, f.budget);
+    if !reserve_due(target, r.set, current) {
+        return;
+    }
+    match host.reserve_video_memory(target) {
+        Ok(()) => {
+            let now = host.video_memory_groups().map_or(target, |[own, _]| own[3]);
+            let line = reserve_line(target, now, available, f.budget, f.system, current);
+            if r.set.is_none_or(|s| s.abs_diff(target) >= RESERVE_SAID) {
+                tracing::info!("{line}");
+            } else {
+                tracing::debug!("{line}");
+            }
+            (r.set, r.refused) = (Some(target), 0);
+        }
+        Err(e) => {
+            r.refused += 1;
+            if r.refused == 1 || r.refused == RESERVE_TRIES {
+                tracing::warn!(
+                    "card memory: the system refused to reserve {} MB of the card's own ({e}; it could reserve {} MB, \
+                     {} MB held){}",
+                    target >> 20,
+                    available >> 20,
+                    current >> 20,
+                    if r.refused == RESERVE_TRIES { "; not asked again" } else { "" }
+                );
+            }
+        }
     }
 }
 
@@ -773,12 +923,14 @@ const SMALL_CARD: u64 = 10 << 30;
 /// under that, as the streamed memory's automatic budget takes it); `None` before the host is
 /// made, or where its memory is not known.
 pub(crate) fn small_card() -> Option<bool> {
-    let mut memory = crate::host::host_if_initialized()?.adapter_memory();
-    let named = asked();
-    if named != 0 && (memory == 0 || named < memory) {
-        memory = named;
-    }
+    let memory = card_memory_of(crate::host::host_if_initialized()?.adapter_memory(), asked());
     (memory != 0).then_some(memory < SMALL_CARD)
+}
+
+/// The card's memory as a small card is told by: the card's own (`adapter`), or the launch's
+/// budget (`named`, 0 for none) where it is lower or the card's is not known (0).
+fn card_memory_of(adapter: u64, named: u64) -> u64 {
+    if named != 0 && (adapter == 0 || named < adapter) { named } else { adapter }
 }
 
 /// A switch `name` that is on by default on a small card ([`small_card`]) and off on a larger
@@ -1946,5 +2098,96 @@ mod spare_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn small_discrete_cards_reserve_by_default_and_larger_ones_do_not() {
+        // The memory DXGI gives for 4, 6 and 8 GB cards, a 10 GB card that gives a little
+        // under 10 GiB, and the 8 GB simulation on a 16 GB card.
+        for memory in [4 * GB, 6 * GB, 8176 * MB, 8 * GB, 10_067 * MB, card_memory_of(16 * GB, 7178 * MB)] {
+            assert!(reserve_for(None, Some(false), memory), "{} MB", memory >> 20);
+            assert!(reserve_for(Some(" "), Some(false), memory), "{} MB", memory >> 20);
+        }
+        // 10 GiB and over: 11, 12, 16 and 24 GB cards, and a --card-budget over the card's.
+        for memory in [10 * GB, 11 * GB, 12 * GB, 16 * GB, 24 * GB, card_memory_of(16 * GB, 20 * GB)] {
+            assert!(!reserve_for(None, Some(false), memory), "{} MB", memory >> 20);
+        }
+        // A card whose memory is not known, or not known to be its own: none by default.
+        assert!(!reserve_for(None, Some(false), 0));
+        assert!(!reserve_for(None, None, 8 * GB));
+    }
+
+    #[test]
+    fn the_switch_turns_it_off_on_a_small_card_and_on_on_a_large_one_never_on_an_integrated_gpu() {
+        assert!(!reserve_for(Some("0"), Some(false), 8 * GB));
+        assert!(!reserve_for(Some(" 0 "), Some(false), card_memory_of(16 * GB, 7178 * MB)));
+        assert!(reserve_for(Some("1"), Some(false), 16 * GB));
+        assert!(reserve_for(Some("1"), None, 16 * GB));
+        // An integrated GPU's memory is the PC's: never, whatever is asked.
+        assert!(!reserve_for(None, Some(true), 512 * MB));
+        assert!(!reserve_for(Some("1"), Some(true), 512 * MB));
+        // The other switch words, and any other word as the default.
+        assert!(!reserve_for(Some("Off"), Some(false), 8 * GB));
+        assert!(reserve_for(Some("on"), Some(false), 16 * GB));
+        assert!(reserve_for(Some("auto"), Some(false), 8 * GB));
+        assert!(!reserve_for(Some("auto"), Some(false), 16 * GB));
+    }
+
+    #[test]
+    fn the_card_memory_is_the_launchs_budget_where_lower() {
+        assert_eq!(card_memory_of(16 * GB, 0), 16 * GB);
+        assert_eq!(card_memory_of(16 * GB, 7178 * MB), 7178 * MB);
+        assert_eq!(card_memory_of(8 * GB, 12 * GB), 8 * GB);
+        assert_eq!(card_memory_of(0, 7178 * MB), 7178 * MB);
+        assert_eq!(card_memory_of(0, 0), 0);
+    }
+
+    #[test]
+    fn the_reservation_is_the_layers_budget_at_most_what_the_system_can_reserve() {
+        // A real 8 GB card: the budget, or less where the system can reserve less.
+        assert_eq!(reserve_target(7300 * MB, 0, 7300 * MB), 7300 * MB);
+        assert_eq!(reserve_target(3900 * MB, 0, 7300 * MB), 3900 * MB);
+        // The simulation: the launch's 7178 MB, not the 16 GB card's budget.
+        assert_eq!(reserve_target(15_000 * MB, 0, 7178 * MB), 7178 * MB);
+        // Room counted net of what is held does not take it down; still at most the budget.
+        assert_eq!(reserve_target(100 * MB, 3900 * MB, 7300 * MB), 3900 * MB);
+        assert_eq!(reserve_target(100 * MB, 7300 * MB, 7000 * MB), 7000 * MB);
+        assert_eq!(reserve_target(0, 0, 7300 * MB), 0);
+    }
+
+    #[test]
+    fn the_reservation_is_set_again_on_a_change_of_32_mb_or_when_the_system_holds_less() {
+        // The first.
+        assert!(reserve_due(7178 * MB, None, 0));
+        // Nothing to reserve: what is held stays.
+        assert!(!reserve_due(0, None, 0));
+        assert!(!reserve_due(0, Some(7178 * MB), 7178 * MB));
+        // Held, moved by less than 32 MB either way.
+        assert!(!reserve_due(7178 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(!reserve_due(7200 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(!reserve_due(7150 * MB, Some(7178 * MB), 7178 * MB));
+        // Moved by 32 MB or more.
+        assert!(reserve_due(7210 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(reserve_due(7146 * MB, Some(7178 * MB), 7178 * MB));
+        // The system holds 32 MB or more less than the target.
+        assert!(reserve_due(7178 * MB, Some(7178 * MB), 7146 * MB - 1));
+        assert!(!reserve_due(7178 * MB, Some(7178 * MB), 7146 * MB));
+    }
+
+    #[test]
+    fn the_reservations_line_says_what_was_asked_and_what_the_system_holds() {
+        assert_eq!(
+            reserve_line(7178 * MB, 7178 * MB, 8100 * MB, 7178 * MB, 15_800 * MB, 0),
+            "card memory: 7178 MB of the card's own reserved for this process (CLANCY_VRAM_RESERVE): asked 7178 MB, \
+             the system could reserve 8100 MB, budget 7178 MB (the system's 15800 MB), held before 0 MB"
+        );
     }
 }
