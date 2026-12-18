@@ -478,6 +478,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
+    crate::sessionwatch::made(crate::sessionwatch::Made::Upscaler, 0);
     let running = ffx::provider(library, &mut context);
     tracing::info!(
         flags = format_args!("{:#x}", create.flags),
