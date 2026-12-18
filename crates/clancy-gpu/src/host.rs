@@ -13988,8 +13988,9 @@ impl HostList {
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
-    /// for the diagnostics that read a texture inside the list.
-    #[cfg(feature = "diagnostics")]
+    /// for the diagnostics that read a texture inside the list, and for a
+    /// readback item's copy of a render target the console keeps linear
+    /// (`crate::list` `copy_into_block`).
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
@@ -14056,6 +14057,13 @@ impl HostList {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+    }
+
+    /// Whether a barrier entry of the title's read for this list so far
+    /// names `copy` ([`HostList::stated`]), any of its subresources.
+    pub(crate) fn states(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.iter().any(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy))
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
