@@ -579,7 +579,26 @@ code came from:
   viewport_rect); from commit 3297eaff0 by Logan1h, the radar group of the
   HUD layout closed at the health heart's round badge, so the badge and the
   heart stay with the health bar (crates/clancy-gpu/src/draw.rs hud_viewport,
-  next_hud_radar_group, health_badge_colour).
+  next_hud_radar_group, health_badge_colour); in
+  1.10 also, the shader translator's batch for AMD cards, on AMD hosts only: from
+  commit 5f05d69bf by gamingwithhomie (#4694), v_med3_f32 ordering NaNs by
+  the MODE.IEEE bit the program writes, the bit followed through the IR and
+  its control flow (crates/clancy-shader/src/ir.rs Reg::ModeIeee, gfx10/mod.rs
+  mode_bits, emit/lower.rs FloatMode, IeeeUses, med3_ieee, emit/mod.rs
+  choose_form); from commit 196630efe by ExzoTikStyle (#221), a pixel
+  program's helper lanes taking a wave reduction over their own value only
+  in a proven minimum waterfall, behind CLANCY_AMD_HELPER_NARROW, off
+  (emit/lower.rs waterfall_minimum, shape); from commit 4a7c61ec5 by Logan
+  (#169), a loop that a lane mask a counted compare clears ends counted as
+  ending at that pass, without the iteration limit (emit/counted.rs
+  mask_terminated_passes, MaskEval); from commit 0e1f86490 by Sergey
+  Aksenov and commit 06d3fbab8 by gamingwithhomie (#6847), a raw view's
+  bytes 4, 8 or 12 bytes into a unit of the heap view named by their place in
+  the table word and read so by the translation, in place of a view made at
+  each bind, not on RDNA 2, behind CLANCY_HEAP_BYTES_PLACE (emit/shader.rs
+  BYTES_PLACE, emit/lower.rs heap_bytes, listed_shift; crates/clancy-gpu/
+  src/descriptor/host.rs heap_bytes, heap_offset, placed_units; draw.rs
+  bytes_word, bytes_placed).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
