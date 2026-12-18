@@ -2895,6 +2895,40 @@ pub fn coherent_views_enabled() -> bool {
     });
     asked.unwrap_or(false)
 }
+/// `CLANCY_AMD_HELPER_NARROW`: on an AMD host ([`host_is_amd`]), a pixel program's helper lanes
+/// take a wave reduction over their own value (`Lower::helper_reads_own`) only where it steers a
+/// minimum waterfall (`Lower::waterfall_minimum`), and the wave's result everywhere else, in place
+/// of every minimum, maximum, AND and OR. A test for derivatives at edges: no reduction of the
+/// title has that waterfall's form, so with it on no helper lane on AMD takes its own value (the
+/// loops the wider form lets helper lanes leave then rely on the card giving them the wave's
+/// result). `1`, `on`, `true` or `yes`; off by default. No other host reads it. Read once; part
+/// of the translation cache key when set ([`crate::LATER_SWITCHES`]).
+fn amd_helper_narrow() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_AMD_HELPER_NARROW.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var_os("CLANCY_AMD_HELPER_NARROW").as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`amd_helper_narrow`] as given, whatever the environment says.
+    pub(super) static TEST_AMD_HELPER_NARROW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a switch's value turns it on: `1`, `on`, `true` or `yes` (case, spaces and one pair
+/// of double quotes aside).
+fn switch_on(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(text) = value.and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    let text = text.trim();
+    let text = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(text).trim();
+    ["1", "on", "true", "yes"].iter().any(|w| text.eq_ignore_ascii_case(w))
+}
+
 /// `CLANCY_AMD_PLAIN_BRANCHES`: on an AMD host ([`host_is_amd`]), a branch on the negation of
 /// a condition is written as a branch on the condition with its targets exchanged
 /// (the clean-up passes of `bitcode::opt`): AMD's compiler was seen to get the negated form
@@ -4556,8 +4590,7 @@ impl<'a> Lower<'a> {
         for &(_, w) in &inst.writes {
             let val = if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
-                let own = self.own_bits.totals.contains(&w);
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
+                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, w)) {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 }
@@ -4576,7 +4609,7 @@ impl<'a> Lower<'a> {
     /// `own`: a wave OR that only steers a loop over each lane's own bits
     /// ([`super::own_bits`]); where two host waves cannot exchange their halves' ORs it is
     /// this host wave's.
-    fn shape(&mut self, shape: super::wave::Shape, own: bool) -> Result<V, Why> {
+    fn shape(&mut self, shape: super::wave::Shape, result: Value) -> Result<V, Why> {
         use super::wave::{Op, Shape};
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
@@ -4692,7 +4725,11 @@ impl<'a> Lower<'a> {
             // 32 threads or fewer, which one host wave holds whole (combining with the 0 a
             // missing half "gives" broke AND, MIN and signed MAX)
             r
-        } else if own && prefix.is_none() && op == Op::Or && !self.all_lanes(self.cur_ir) {
+        } else if prefix.is_none()
+            && op == Op::Or
+            && self.own_bits.totals.contains(&result)
+            && !self.all_lanes(self.cur_ir)
+        {
             // each thread walks the bits of this value and works only at its own, which the
             // host wave's OR holds: the same run as with the console wave's OR
             r
@@ -4758,7 +4795,112 @@ impl<'a> Lower<'a> {
             op,
             Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF | Op::Or | Op::And
         );
-        Ok(if prefix.is_none() && idempotent { self.helper_reads_own(x, r) } else { r })
+        if prefix.is_some() || !idempotent || !self.s.pixel {
+            return Ok(r);
+        }
+        // `CLANCY_AMD_HELPER_NARROW=1` (AMD hosts, a test): only where the result steers a
+        // minimum waterfall and nothing else ([`Self::waterfall_minimum`]); a result read as data
+        // keeps the wave's in every lane of the quad, as on the console, where the helper lanes
+        // take part in the reduction (their own value makes a derivative the console has not).
+        // Off by default: none of the title's reductions has that waterfall's form.
+        let own = if host_is_amd() && amd_helper_narrow() {
+            op == Op::MinU && self.waterfall_minimum(result, src)
+        } else {
+            true
+        };
+        Ok(if own { self.helper_reads_own(x, r) } else { r })
+    }
+
+    /// Whether only the two tests of a minimum waterfall read `total`, the wave minimum of
+    /// `item`: the loop's header leaves on the identity (-1) and its back edge moves on the
+    /// lanes whose item is the minimum. A value read as data (through a join too) keeps its
+    /// wave result, for quad reads and derivatives.
+    fn waterfall_minimum(&self, total: Value, item: Value) -> bool {
+        const ZERO: Operand = Operand::Const(128);
+        const IDENTITY: Operand = Operand::Const(193); // inline -1
+
+        let b = self.cur_ir;
+        let header = &self.x.p.blocks[b];
+        let Exit::Branch { taken, not_taken: next } = header.exit else {
+            return false;
+        };
+        let body = &self.x.p.blocks[next];
+        if taken == b
+            || taken == next
+            || body.preds != [b]
+            || body.exit != Exit::Jump(b)
+            || self.readers.phis.contains_key(&total)
+            || self.readers.insts.get(&total).is_none_or(|uses| uses.len() != 2)
+        {
+            return false;
+        }
+        let [.., done, branch] = &header.insts[..] else { return false };
+        let [matches, step, advance, back] = &body.insts[..] else { return false };
+        if done.name() != "s_cmp_eq_u32"
+            || branch.name() != "s_cbranch_scc1"
+            || matches.name() != "v_cmp_eq_u32"
+            || step.name() != "v_cndmask_b32"
+            || advance.name() != "v_add_nc_u32"
+            || back.name() != "s_branch"
+        {
+            return false;
+        }
+        let Fields::Sop { src, .. } = &done.fields else { return false };
+        let [Operand::Scalar { code, .. }, IDENTITY] = src[..] else { return false };
+        // The sources of a VALU instruction with no modifier and no lanes moved.
+        fn plain(inst: &Inst) -> Option<&[Operand]> {
+            match &inst.fields {
+                Fields::Valu(v)
+                    if v.dpp.is_none() && v.sdwa.is_none() && v.abs == 0 && v.neg == 0 && !v.clamp && v.omod == 0 =>
+                {
+                    Some(&v.src[..])
+                }
+                _ => None,
+            }
+        }
+        let (Some(eq), Some(delta), Some(add)) = (plain(matches), plain(step), plain(advance)) else {
+            return false;
+        };
+        let [Operand::Scalar { code: min, .. }, Operand::Vector { reg, .. }] = eq[..] else {
+            return false;
+        };
+        let [ZERO, Operand::Vector { reg: one, .. }, Operand::Scalar { code: mask, .. }] = delta[..] else {
+            return false;
+        };
+        let [Operand::Vector { reg: cursor, .. }, Operand::Vector { reg: inc, .. }] = add[..] else {
+            return false;
+        };
+        // Both readers test this very reduction, and the item test chooses the increment, with
+        // no lanes moved between.
+        if done.read(Reg::S(code)) != Some(total)
+            || matches.read(Reg::S(min)) != Some(total)
+            || matches.read(Reg::V(reg)) != Some(item)
+            || matches.writes.first().map(|w| w.0) != Some(Reg::S(mask))
+            || step.write(Reg::V(inc)).is_none()
+        {
+            return false;
+        }
+        let Some(Val::I32(unit)) = step.read(Reg::V(one)).and_then(|v| self.vals.get(&v)) else {
+            return false;
+        };
+        if self.s.m.int_value(*unit) != Some(1) {
+            return false;
+        }
+        // The cycle closes: the cursor moves on by (minimum == item), and the same cursor (or
+        // the identity once a lane is done) is offered on the next pass.
+        let Some(counter) = advance.read(Reg::V(cursor)) else { return false };
+        let Some(&(block, i)) = self.phi_at.get(&counter) else { return false };
+        let Some(edge) = header.preds.iter().position(|&pred| pred == next) else { return false };
+        if block != b || advance.write(Reg::V(cursor)) != Some(header.phis[i].args[edge]) {
+            return false;
+        }
+        header.insts.iter().rev().any(|inst| {
+            inst.write(Reg::V(reg)) == Some(item)
+                && inst.name() == "v_cndmask_b32"
+                && plain(inst).is_some_and(|args| {
+                    matches!(args[..], [IDENTITY, Operand::Vector { reg, .. }, _] if inst.read(Reg::V(reg)) == Some(counter))
+                })
+        })
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
@@ -18290,6 +18432,13 @@ mod int_image_load_tests {
     }
 
     fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
+        let native = image_program(&[prelude, &image, body].concat());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        lower_image_program(&native, &p)
+    }
+
+    /// The compute program of [`lower_image_cs_with`] around `body`.
+    fn image_program(body: &[u32]) -> NativeProgram {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -18299,13 +18448,11 @@ mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(prelude);
-        words.extend_from_slice(&image);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
 
-        let native = NativeProgram {
+        NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
             vgprs: 8,
@@ -18362,15 +18509,16 @@ mod int_image_load_tests {
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
+        }
+    }
+
+    fn lower_image_program(native: &NativeProgram, p: &ir::Program) -> super::Lowered {
+        let st = structure::structure(p).expect("structure");
+        let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(p, native).expect("io::raise");
         super::lower(&super::Parts {
-            native: &native,
-            p: &p,
+            native,
+            p,
             st: &st,
             io: &stage_io,
             res: &res,
@@ -18380,6 +18528,216 @@ mod int_image_load_tests {
             mesh_stride: 0,
         })
         .expect("lower")
+    }
+
+    /// A wave64 waterfall over clustered lights: each lane offers its next item (v6) until it
+    /// reaches its count (v1); the minimum is over the live lanes only; the lanes that offered it
+    /// move on, and the loop ends when the minimum is the identity.
+    fn waterfall_min() -> Vec<u32> {
+        let mut words = vec![
+            0xBEAC_047E,          // s_mov_b64 s[44:45], exec  (the live lanes)
+            0xBEFE_0A7E,          // s_wqm_b64 exec, exec      (the helpers join)
+            vop1(0x001, 6, 128),  // v_mov_b32 v6, 0           (this lane's next item)
+            vop1(0x001, 10, 129), // v_mov_b32 v10, 1
+        ];
+        let head = words.len();
+        words.extend([
+            0x7C00_0000 | 0xC4 << 17 | 6 << 9 | 257, // v_cmp_gt_u32 vcc, v1, v6: items left
+            vop2(0x01, 7, 6, 0xC1),                  // v_cndmask_b32 v7, -1, v6, vcc
+        ]);
+        wave_min(&mut words);
+        words.push(s_cmp_eq_u32(2, 0xC1)); // s_cmp_eq_u32 s2, -1
+        let exit_branch = words.len();
+        words.extend([
+            0xBF85_0000,                           // s_cbranch_scc1 out (patched below)
+            0x7C00_0000 | 0xC2 << 17 | 7 << 9 | 2, // v_cmp_eq_u32 vcc, s2, v7: this lane's item
+            vop2(0x01, 9, 10, 128),                // v_cndmask_b32 v9, 0, v10, vcc
+            vop2(0x25, 6, 9, 256 + 6),             // v_add_nc_u32 v6, v6, v9
+        ]);
+        let back = head as i32 - (words.len() as i32 + 1);
+        words.push(0xBF82_0000 | (back as u16) as u32); // s_branch head
+        words[exit_branch] |= (words.len() - exit_branch - 1) as u32;
+        words.push(vop1(0x001, 0, 256 + 6)); // v_mov_b32 v0, v6 (stored)
+        words
+    }
+
+    /// v7's minimum over the wave into s2, with -1 for the lanes outside the saved live mask.
+    fn wave_min(words: &mut Vec<u32>) {
+        words.extend([
+            0xBE80_25C1, // s_or_saveexec_b64 s[0:1], -1
+            0x8782_002C, // s_and_b64 s[2:3], s[44:45], s[0:1]
+        ]);
+        words.extend(vop3(0x101, 5, 0xC1, 256 + 7, 2)); // v_cndmask_b32 v5, -1, v7, s[2:3]
+        // v_min_u32 v5, v5, v5 dpp8:[1,0,3,2,5,4,7,6] / [2,2,0,0,6,6,4,4] / [4,4,4,4,0,0,0,0]
+        for sel in [[1, 0, 3, 2, 5, 4, 7, 6], [2, 2, 0, 0, 6, 6, 4, 4], [4, 4, 4, 4, 0, 0, 0, 0]] {
+            let sel = sel.iter().enumerate().fold(0u32, |a, (i, &l)| a | l << (3 * i));
+            words.extend([vop2(0x13, 5, 5, 0xE9), sel << 8 | 5]);
+        }
+        // v_min_u32 v5, v5, v5 row_mirror bound_ctrl:1
+        words.extend([vop2(0x13, 5, 5, 0xFA), 0xF << 28 | 0xF << 24 | 1 << 19 | 0x140 << 8 | 5]);
+        words.extend(vop3(0x378, 8, 256 + 5, 128, 128)); // v_permlanex16_b32 v8, v5, 0, 0
+        words.push(vop2(0x13, 5, 5, 256 + 8)); // v_min_u32 v5, v8, v5
+        words.extend(vop3(0x360, 2, 256 + 5, 128 + 32, 0)); // v_readlane_b32 s2, v5, 32
+        words.push(vop2(0x13, 5, 5, 2)); // v_min_u32 v5, s2, v5
+        words.extend(vop3(0x360, 2, 256 + 5, 128, 0)); // v_readlane_b32 s2, v5, 0
+        words.push(0xBEFE_0400); // s_mov_b64 exec, s[0:1]
+    }
+
+    fn minimum_dxil(stage: HwStage, words: &[u32]) -> Vec<u8> {
+        use crate::emit::validator::Validator;
+
+        let mut native = image_program(words);
+        native.vgprs = 16;
+        native.wave64 = true;
+        native.stage = stage;
+        if stage == HwStage::Ps {
+            native.io = StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0,
+                patches: vec![],
+            };
+        }
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let mut dxil = lower_image_program(&native, &p).dxil;
+        if let Some(path) = Validator::default_path() {
+            Validator::load(Some(&path)).expect("the DXIL validator").validate(&mut dxil).expect("the wave minimum's DXIL");
+        }
+        dxil
+    }
+
+    #[derive(Default)]
+    struct MinimumFlow {
+        // The emitted function's value ids of the operands.
+        wave: u64,
+        input: u64,
+        helper: Option<u64>,
+        selects: Vec<(u64, [u64; 3])>,
+        equalities: Vec<[u64; 2]>,
+        quad_input: Option<u64>,
+    }
+
+    /// How the wave minimum of `words` flows in the DXIL of a program of `stage` made for an AMD
+    /// host (`amd`) or another, with `narrow` as `CLANCY_AMD_HELPER_NARROW`.
+    fn minimum_flow(stage: HwStage, words: &[u32], amd: bool, narrow: bool) -> MinimumFlow {
+        let was = (super::TEST_HOST_AMD.replace(Some(amd)), super::TEST_AMD_HELPER_NARROW.replace(Some(narrow)));
+        let dxil = minimum_dxil(stage, words);
+        super::TEST_HOST_AMD.set(was.0);
+        super::TEST_AMD_HELPER_NARROW.set(was.1);
+        let mut flow = MinimumFlow::default();
+        let mut names = std::collections::HashMap::new();
+        let mut integers = std::collections::HashMap::new();
+        // Globals, functions, constants, then the instructions with a value are numbered in
+        // that order; an instruction's operands are relative to its own id.
+        let mut id = 0;
+        dxil_records(&dxil, |block, code, ops| match (block, code) {
+            (Some(8), 7 | 8) => id += 1,
+            (Some(11), 1) => {} // SETTYPE
+            (Some(11), 4) => {
+                integers.insert(id, ops[0]);
+                id += 1;
+            }
+            (Some(11), _) => id += 1,
+            (Some(14), 1) => {
+                let name: String = ops[1..].iter().map(|&ch| ch as u8 as char).collect();
+                names.insert(ops[0], name);
+            }
+            (Some(12), 1 | 10 | 11) => {} // block count, return, branch
+            (Some(12), _) => {
+                match code {
+                    34 => match names[&(id - ops[3])].as_str() {
+                        "dx.op.waveActiveOp.i32" => {
+                            assert_eq!(flow.wave, 0, "one wave minimum");
+                            // (a positive integer constant is written as its value << 1)
+                            assert_eq!(integers[&(id - ops[6])], 2 << 1, "a minimum");
+                            assert_eq!(integers[&(id - ops[7])], 1 << 1, "unsigned");
+                            flow.wave = id;
+                            flow.input = id - ops[5];
+                        }
+                        "dx.op.isHelperLane.i1" => flow.helper = Some(id),
+                        "dx.op.quadOp.i32" => flow.quad_input = Some(id - ops[5]),
+                        "dx.op.rawBufferStore.i32" | "dx.op.discard" => return,
+                        _ => {}
+                    },
+                    29 => flow.selects.push((id, [id - ops[0], id - ops[1], id - ops[2]])),
+                    28 if ops[2] == 32 => flow.equalities.push([id - ops[0], id - ops[1]]),
+                    _ => {}
+                }
+                id += 1;
+            }
+            _ => {}
+        });
+        assert_ne!(flow.wave, 0, "no wave minimum");
+        flow
+    }
+
+    #[test]
+    fn a_pixel_helper_lane_leaves_a_wave_minimum_waterfall() {
+        let words = waterfall_min();
+        for (amd, narrow) in [(true, true), (true, false), (false, true), (false, false)] {
+            let ps = minimum_flow(HwStage::Ps, &words, amd, narrow);
+            let helper = ps.helper.expect("the helper test");
+            let &(selected, [own, live, _]) = ps
+                .selects
+                .iter()
+                .find(|(_, [_, _, cond])| *cond == helper)
+                .expect("the helper test chooses the waterfall's minimum");
+            // A lane offering 9 where the wave's minimum is 2 matches 9 only as a helper, at
+            // both the exit test and the item test.
+            let values = std::collections::HashMap::from([(ps.input, 9), (ps.wave, 2)]);
+            assert_eq!((values[&own], values[&live]), (9, 2));
+            assert_eq!(ps.equalities.iter().filter(|args| args.contains(&selected)).count(), 2);
+        }
+        let cs = minimum_flow(HwStage::Cs, &words, true, true);
+        assert_eq!(cs.helper, None);
+        assert_eq!(cs.equalities.iter().filter(|args| args.contains(&cs.wave)).count(), 2);
+    }
+
+    /// `words` with the wave minimum in s2 then read across the quad.
+    fn quad_minimum(mut words: Vec<u32>, amd: bool, narrow: bool) -> MinimumFlow {
+        words.extend([
+            vop1(0x001, 5, 2),    // v_mov_b32 v5, s2
+            vop1(0x001, 0, 0xFA), // v_mov_b32 v0, v5 quad_perm:[1,0,3,2]
+            0xF << 28 | 0xF << 24 | 0xB1 << 8 | 5,
+        ]);
+        minimum_flow(HwStage::Ps, &words, amd, narrow)
+    }
+
+    #[test]
+    fn a_quad_read_of_a_wave_minimum_sees_the_wave_result_with_the_narrow_form() {
+        let mut words = vec![
+            0xBEAC_047E,         // s_mov_b64 s[44:45], exec
+            0xBEFE_0A7E,         // s_wqm_b64 exec, exec
+            vop1(0x001, 7, 257), // v_mov_b32 v7, v1
+        ];
+        wave_min(&mut words);
+        for words in [words, waterfall_min()] {
+            // With the narrow form on AMD, the minimum read as data is the wave's in the helper
+            // lanes too.
+            let ps = quad_minimum(words.clone(), true, true);
+            assert_eq!(ps.quad_input, Some(ps.wave), "the quad read takes the wave result");
+            assert_eq!(ps.helper, None);
+            // By default, and on other hosts whatever the switch, a helper lane takes its own.
+            for (amd, narrow) in [(true, false), (false, false), (false, true)] {
+                let ps = quad_minimum(words.clone(), amd, narrow);
+                let helper = ps.helper.expect("the helper test");
+                let &(selected, _) = ps.selects.iter().find(|(_, [_, _, c])| *c == helper).expect("the helper's choice");
+                assert_eq!(ps.quad_input, Some(selected), "amd={amd} narrow={narrow}");
+            }
+        }
+    }
+
+    #[test]
+    fn amd_helper_narrow_reads_its_words() {
+        use std::ffi::OsStr;
+        for on in ["1", "on", "TRUE", " yes ", "\"1\""] {
+            assert!(super::switch_on(Some(OsStr::new(on))), "{on}");
+        }
+        for off in ["0", "off", "", "2", "no"] {
+            assert!(!super::switch_on(Some(OsStr::new(off))), "{off}");
+        }
+        assert!(!super::switch_on(None));
     }
 
     /// An `image_sample_lz` (2D) through an immediate sampler is lowered with one division per

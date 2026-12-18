@@ -576,7 +576,11 @@ code came from:
   commit 5f05d69bf (#4694), v_med3_f32 ordering NaNs by the MODE.IEEE bit
   the program writes, the bit followed through the IR and its control flow
   (crates/clancy-shader/src/ir.rs Reg::ModeIeee, gfx10/mod.rs mode_bits,
-  emit/lower.rs FloatMode, IeeeUses, med3_ieee, emit/mod.rs choose_form).
+  emit/lower.rs FloatMode, IeeeUses, med3_ieee, emit/mod.rs choose_form);
+  from commit 196630efe (#221), a pixel program's helper lanes taking a
+  wave reduction over their own value only in a proven minimum waterfall,
+  behind CLANCY_AMD_HELPER_NARROW, off (emit/lower.rs waterfall_minimum,
+  shape).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
