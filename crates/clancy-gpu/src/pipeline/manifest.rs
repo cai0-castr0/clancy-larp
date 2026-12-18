@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 160] = [
+const RUNTIME_ONLY: [&str; 161] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -334,10 +334,11 @@ const RUNTIME_ONLY: [&str; 160] = [
     // Where some render targets' memory comes from (`crate::placedrt`): a
     // texture is made with the same description either way.
     "CLANCY_PLACED_RT",
-    // When the last table of ray tracing's bottom levels is let go
-    // (`crate::rt`), and whether the driver's cache is mapped at the end of
+    // When the last table of ray tracing's bottom levels, and a structure
+    // record, are let go (`crate::rt`), and whether the driver's cache is mapped at the end of
     // the loading (`crate::drivercache`): neither changes how a pipeline is
     // made.
+    "CLANCY_RT_QUARANTINE_MS",
     "CLANCY_RT_TRIM_LIVE",
     "CLANCY_DRIVER_CACHE_WARM",
     // Whether committed read-only textures are paged in the background
