@@ -573,14 +573,17 @@ code came from:
   kept_at_reset).
 - larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
   1.10, the shader translator's batch for AMD cards, on AMD hosts only: from
-  commit 5f05d69bf (#4694), v_med3_f32 ordering NaNs by the MODE.IEEE bit
-  the program writes, the bit followed through the IR and its control flow
-  (crates/clancy-shader/src/ir.rs Reg::ModeIeee, gfx10/mod.rs mode_bits,
-  emit/lower.rs FloatMode, IeeeUses, med3_ieee, emit/mod.rs choose_form);
-  from commit 196630efe (#221), a pixel program's helper lanes taking a
-  wave reduction over their own value only in a proven minimum waterfall,
-  behind CLANCY_AMD_HELPER_NARROW, off (emit/lower.rs waterfall_minimum,
-  shape).
+  commit 5f05d69bf by gamingwithhomie (#4694), v_med3_f32 ordering NaNs by
+  the MODE.IEEE bit the program writes, the bit followed through the IR and
+  its control flow (crates/clancy-shader/src/ir.rs Reg::ModeIeee, gfx10/mod.rs
+  mode_bits, emit/lower.rs FloatMode, IeeeUses, med3_ieee, emit/mod.rs
+  choose_form); from commit 196630efe by ExzoTikStyle (#221), a pixel
+  program's helper lanes taking a wave reduction over their own value only
+  in a proven minimum waterfall, behind CLANCY_AMD_HELPER_NARROW, off
+  (emit/lower.rs waterfall_minimum, shape); from commit 4a7c61ec5 by Logan
+  (#169), a loop that a lane mask a counted compare clears ends counted as
+  ending at that pass, without the iteration limit (emit/counted.rs
+  mask_terminated_passes, MaskEval).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
