@@ -1769,6 +1769,7 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    crate::sessionwatch::made(crate::sessionwatch::Made::Upscaler, 0);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),

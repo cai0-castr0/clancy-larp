@@ -18175,6 +18175,7 @@ impl Host {
                         "swap chain: buffers made again for another size or format"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
+                    crate::sessionwatch::made(crate::sessionwatch::Made::SwapChain, 0);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
@@ -18587,6 +18588,7 @@ impl Host {
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
+            crate::sessionwatch::made(crate::sessionwatch::Made::SwapChain, 0);
             Ok(Presenter {
                 swap_chain,
                 width,

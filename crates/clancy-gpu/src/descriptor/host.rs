@@ -186,6 +186,8 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
+    /// This heap's part of the count of host heaps alive ([`alive_now`]).
+    _alive: Alive,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -502,20 +504,96 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// Host shader-visible heaps alive now, view heaps then sampler heaps: how
+/// many and their bytes. A view heap's memory is on the card in no pool of
+/// the layer's account; the session watch says these (`crate::sessionwatch`).
+static ALIVE: [[std::sync::atomic::AtomicU64; 2]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+
+/// One host heap's part of [`ALIVE`], taken back when the heap goes (after
+/// the lists that may bind it have run: `crate::host::retire`).
+struct Alive {
+    sampler: bool,
+    bytes: u64,
+}
+
+impl Alive {
+    fn new(sampler: bool, bytes: u64) -> Self {
+        let [n, b] = &ALIVE[usize::from(sampler)];
+        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        b.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        Self { sampler, bytes }
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        let [n, b] = &ALIVE[usize::from(self.sampler)];
+        n.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        b.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Host view heaps (`sampler`: sampler heaps) alive now and their bytes.
+pub(crate) fn alive_now(sampler: bool) -> [u64; 2] {
+    ALIVE[usize::from(sampler)].each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Bytes said in MB, or in KB under a MB.
+pub(crate) fn mb_or_kb(bytes: u64) -> String {
+    if bytes >= 1 << 20 {
+        format!("{} MB", bytes >> 20)
+    } else {
+        format!("{} KB", bytes.div_ceil(1 << 10))
+    }
+}
+
+/// The line a host heap's making says: a view heap (`sampler`: a sampler
+/// heap) of `slots` slots of `step` bytes for a title heap of `title_slots`,
+/// the card's own memory in use right before and right after it was made
+/// (`None`: the system said none), and the heaps of its kind alive now with
+/// their bytes ([`alive_now`]).
+fn made_line(sampler: bool, title_slots: u32, slots: u32, step: u32, used: [Option<u64>; 2], alive: [u64; 2]) -> String {
+    let kind = if sampler { "sampler" } else { "view" };
+    let bytes = u64::from(slots) * u64::from(step);
+    let around = match used {
+        [Some(before), Some(after)] => format!(
+            "the card's own in use {} MB right before, {} MB right after ({:+} MB)",
+            before >> 20,
+            after >> 20,
+            (after >> 20) as i64 - (before >> 20) as i64
+        ),
+        _ => "the card's own in use not reported".to_owned(),
+    };
+    format!(
+        "host {kind} heap made: {slots} slots of {step} B, {} on the card in no pool of the layer's (the title's heap \
+         has {title_slots}); {around}; host {kind} heaps alive {}, {}",
+        mb_or_kb(bytes),
+        alive[0],
+        mb_or_kb(alive[1]),
+    )
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
+        let title_slots = count;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         } else {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
+        // The card's own memory in use by the system's count right before and
+        // right after the heap is made, for the line that says it.
+        let used_around = std::cell::Cell::new([None::<u64>; 2]);
+        let used_now = || host.video_memory_groups().map(|[own, _]| own[1]);
         let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
             // (A view heap's memory is in no pool of the account: the
             // system's figures around its making say what it takes.)
             if !sampler {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
             }
+            let before = used_now();
             // SAFETY: plain heap creation.
             let heap = unsafe {
                 host.device
@@ -526,6 +604,7 @@ impl HostHeap {
                         NodeMask: 0,
                     })
             };
+            used_around.set([before, used_now()]);
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
             }
@@ -621,7 +700,13 @@ impl HostHeap {
                 host.device.GetDescriptorHandleIncrementSize(kind),
             )
         };
-        tracing::debug!(count, sampler, "host descriptor heap: made");
+        let bytes = u64::from(size) * u64::from(step);
+        let alive = Alive::new(sampler, bytes);
+        tracing::info!("{}", made_line(sampler, title_slots, size, step, used_around.get(), alive_now(sampler)));
+        crate::sessionwatch::made(
+            if sampler { crate::sessionwatch::Made::SamplerHeap } else { crate::sessionwatch::Made::ViewHeap },
+            bytes,
+        );
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -715,6 +800,7 @@ impl HostHeap {
                 .collect(),
             held: HeldSlots::new(if sampler { 0 } else { count }),
             changed: Mutex::default(),
+            _alive: alive,
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -4840,6 +4926,41 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host heap's making is said with its size, the card's use around it and the heaps alive.
+    #[test]
+    fn a_host_heaps_making_is_said_with_its_size_and_the_cards_use() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(
+            made_line(false, 1_245_184, 2_097_153, 64, [Some(6012 * MB), Some(6140 * MB + 5)], [2, 256 * MB + 128]),
+            "host view heap made: 2097153 slots of 64 B, 128 MB on the card in no pool of the layer's (the title's \
+             heap has 1245184); the card's own in use 6012 MB right before, 6140 MB right after (+128 MB); host \
+             view heaps alive 2, 256 MB"
+        );
+        assert_eq!(
+            made_line(true, 128, 2048, 32, [Some(6140 * MB), Some(6140 * MB)], [1, 64 << 10]),
+            "host sampler heap made: 2048 slots of 32 B, 64 KB on the card in no pool of the layer's (the title's \
+             heap has 128); the card's own in use 6140 MB right before, 6140 MB right after (+0 MB); host sampler \
+             heaps alive 1, 64 KB"
+        );
+        assert!(made_line(false, 1, 2, 32, [Some(MB), None], [1, 64]).contains("the card's own in use not reported; "));
+        // A use that fell while the heap was made is said as it was.
+        assert!(made_line(false, 1, 2, 32, [Some(900 * MB), Some(800 * MB)], [1, 64]).contains("(-100 MB)"));
+    }
+
+    /// The count of host heaps alive follows their making and their going.
+    #[test]
+    fn host_heaps_alive_are_counted_until_they_go() {
+        // Sampler heaps: no HostHeap is made in the tests without a card, so the count is this test's.
+        let at_start = alive_now(true);
+        let a = Alive::new(true, 64 << 10);
+        let b = Alive::new(true, 64 << 10);
+        assert_eq!(alive_now(true), [at_start[0] + 2, at_start[1] + (128 << 10)]);
+        drop(a);
+        assert_eq!(alive_now(true), [at_start[0] + 1, at_start[1] + (64 << 10)]);
+        drop(b);
+        assert_eq!(alive_now(true), at_start);
+    }
 
     /// The depth planes' ring takes the last single slots and leaves the heap's layout as it is.
     #[test]
