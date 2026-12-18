@@ -2353,6 +2353,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
                 text.push_str(&host.removal_data(&runs));
                 drop(runs);
                 drop(line);
+            } else if !text.contains(crate::rt::REMOVAL_NOTE) {
+                text.push_str(&crate::rt::removal_note());
             }
             log_removal_context();
         }
@@ -13490,11 +13492,14 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        // What ray tracing did to its structures' memory just before, DRED or not: the stops in
+        // its passes are read against it (`crate::rt::removal_note`).
+        let rt = crate::rt::removal_note();
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return if dred_on() { format!("{rt}; no device-removed data from this D3D12") } else { rt };
         };
-        let mut text = String::new();
+        let mut text = rt;
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
