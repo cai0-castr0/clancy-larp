@@ -19843,6 +19843,70 @@ fn is_breadcrumb_barrier(op: &D3D12_AUTO_BREADCRUMB_OP) -> bool {
     *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
 }
 
+/// Of the lists the breadcrumbs name (`(done, count, op)`: the commands done, the list's commands,
+/// and the op of the command it stopped at, or -1 when it finished), the first the card stopped
+/// inside: some of its commands done and not all, and not standing at its beginning (op 46). The
+/// lists behind the one the card was running read `0/n` at op 46: not begun.
+fn stopped_part_way(lists: &[(u32, u32, i32)]) -> Option<(u32, u32, i32)> {
+    lists
+        .iter()
+        .copied()
+        .find(|&(done, count, op)| done > 0 && done < count && op != D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST.0)
+}
+
+/// With device-removed data on, once the device is removed: the list of ours the card stopped
+/// inside, by the runtime's breadcrumbs ([`stopped_part_way`]), in words ("command 124 of 179 (op
+/// 6)"). `None` without that data, when no list stopped part way (every list ran to its end or had
+/// not begun: the card was not inside one of ours), or when Windows says the driver itself failed
+/// (DRIVER_INTERNAL_ERROR, as after its compiler crashed on #1343's B580): then a pipeline the
+/// driver was making stays a suspect. For `crate::pipeline::removed_while_making`: a pipeline
+/// inside a creation call is in no list the card runs, so a card that stopped inside a list is
+/// no evidence against the pipelines in the making at that moment.
+pub(crate) fn card_stopped_in_a_list() -> Option<String> {
+    if !dred_on() {
+        return None;
+    }
+    let host = host_if_initialized()?;
+    // SAFETY: plain queries of our device after its removal; the breadcrumb nodes are walked as
+    // linked, each history read only below its own count.
+    unsafe {
+        match host.device.GetDeviceRemovedReason() {
+            Ok(()) => return None,
+            Err(e) if e.code() == DXGI_ERROR_DRIVER_INTERNAL_ERROR => return None,
+            Err(_) => {}
+        }
+        let dred = host.device.cast::<ID3D12DeviceRemovedExtendedData1>().ok()?;
+        let crumbs = dred.GetAutoBreadcrumbsOutput().ok()?;
+        let mut lists = Vec::new();
+        let mut node = crumbs.pHeadAutoBreadcrumbNode;
+        while let Some(p) = node.as_ref() {
+            let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+            let op = if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
+                (*p.pCommandHistory.add(done as usize)).0
+            } else {
+                -1
+            };
+            lists.push((done, p.BreadcrumbCount, op));
+            node = p.pNext;
+        }
+        stopped_part_way(&lists).map(|(done, count, op)| format!("command {done} of {count} (op {op})"))
+    }
+}
+
+#[test]
+fn only_a_list_stopped_part_way_is_the_card_stopped_inside_one() {
+    // #1389 (Arc B570): the lists before ran to their end, the one the card ran stopped at its
+    // 124th command (a dispatch), the ones behind it had not begun.
+    let b570 = [(6, 6, -1), (143, 143, -1), (124, 179, 6), (0, 95, 46), (0, 2, 46)];
+    assert_eq!(stopped_part_way(&b570), Some((124, 179, 6)));
+    // #1292/#1341: every list ran to its end; the card was not inside one of ours.
+    assert_eq!(stopped_part_way(&[(6, 6, -1), (2, 2, -1), (133, 133, -1)]), None);
+    // Lists not begun, alone or at their beginning, are not stops inside a list.
+    assert_eq!(stopped_part_way(&[(0, 95, 46), (0, 2, 46)]), None);
+    assert_eq!(stopped_part_way(&[(3, 9, 46)]), None);
+    assert_eq!(stopped_part_way(&[]), None);
+}
+
 fn marker_pixel_hash(marker: &str) -> Option<u64> {
     let at = marker.find("pixel ")?;
     let hex = marker.get(at + 6..at + 22)?;
