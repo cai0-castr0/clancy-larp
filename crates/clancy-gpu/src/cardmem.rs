@@ -122,9 +122,10 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
-    /// of it, at least [`MARGIN_LEAST`].
+    /// of it, at least [`MARGIN_LEAST`]; on a small card, of the budget less
+    /// the small card's margin first ([`small_margin`]).
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        target_of(self.budget, SMALL_MARGIN.load(Relaxed))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -141,6 +142,93 @@ impl Figures {
 /// 5226 MB that never moved, with streamed textures thinned for want of
 /// room.)
 const MARGIN_LEAST: u64 = 160 << 20;
+
+/// The target of a `budget` with a small card's `margin` ([`small_margin`], 0 for none): the
+/// budget less the margin, then less a thirty-second of what is left, at least
+/// [`MARGIN_LEAST`]. A budget the margin would take under [`SMALL_MARGIN_FLOOR`] keeps its
+/// own (no margin).
+fn target_of(budget: u64, margin: u64) -> u64 {
+    let planned = if budget >= SMALL_MARGIN_FLOOR.saturating_add(margin) { budget - margin } else { budget };
+    planned.saturating_sub((planned / 32).max(MARGIN_LEAST))
+}
+
+/// A small card's margin, in bytes, taken off its budget before the target ([`target_of`]);
+/// set once the card is known ([`small_margin`]), 0 before, by default and on a larger card.
+static SMALL_MARGIN: AtomicU64 = AtomicU64::new(0);
+/// Cards under this much of their own memory (or a `--card-budget` under it) take the margin:
+/// 8 GB cards and smaller, not 10 and 12 GB ones.
+const SMALL_MARGIN_UNDER: u64 = 9000 << 20;
+/// The most `CLANCY_VRAM_MARGIN_MB` asks.
+const SMALL_MARGIN_MOST: u64 = 2048 << 20;
+/// No budget is taken under this by the margin.
+const SMALL_MARGIN_FLOOR: u64 = 2 << 30;
+
+/// The margin `CLANCY_VRAM_MARGIN_MB` (`asked`) gives a card of `memory` bytes of its own (or
+/// the launch's lower budget): none at or over [`SMALL_MARGIN_UNDER`] or where the memory is not
+/// known (0); else the MiB asked, at most [`SMALL_MARGIN_MOST`]. Unset, empty, `0` or not a
+/// number: none, the target as it was.
+fn small_margin_for(memory: u64, asked: Option<&str>) -> u64 {
+    if memory == 0 || memory >= SMALL_MARGIN_UNDER {
+        return 0;
+    }
+    asked
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(0, |mb| mb.saturating_mul(1 << 20).min(SMALL_MARGIN_MOST))
+}
+
+/// Settles the small card's margin ([`SMALL_MARGIN`]) once the card is known, and says it once
+/// where `CLANCY_VRAM_MARGIN_MB` is set.
+///
+/// The target is a thirty-second of the budget under it (about 97% on an 8 GB card): at
+/// 7148 MB of a budget of 7378 the system's own budget moves by hundreds of MB, and an 8 GB
+/// card ran into the budget itself, where the frames wait seconds for the PC's memory or the
+/// device is removed. With `CLANCY_VRAM_MARGIN_MB=512` those MB come off first and the
+/// thirty-second after: 6576 MB of a budget of 7300 (90%). It costs streaming: the pressure
+/// thins far textures, the elastic stream budget stops and kept mips go sooner, all at the
+/// lower target. Off by default until an in-game A/B shows what it costs on screen.
+fn small_margin() {
+    static SETTLED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if SETTLED.get().is_some() {
+        return;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    let mut memory = host.adapter_memory();
+    let named = asked();
+    if named != 0 && (memory == 0 || named < memory) {
+        memory = named;
+    }
+    let set = std::env::var("CLANCY_VRAM_MARGIN_MB").ok();
+    let margin = small_margin_for(memory, set.as_deref());
+    SETTLED.get_or_init(|| {
+        SMALL_MARGIN.store(margin, Relaxed);
+        if let Some(set) = set {
+            tracing::info!("{}", margin_line(set.trim(), margin, memory));
+        }
+        margin
+    });
+}
+
+/// The line that says, once, what `CLANCY_VRAM_MARGIN_MB=set` gave a card of `memory` bytes
+/// (or the launch's lower budget): `margin` bytes ([`small_margin_for`]).
+fn margin_line(set: &str, margin: u64, memory: u64) -> String {
+    if margin != 0 {
+        format!(
+            "card memory: CLANCY_VRAM_MARGIN_MB={set}: a small card's margin of {} MB comes off the budget \
+             before the target ({} MB of the card's own)",
+            margin >> 20,
+            memory >> 20
+        )
+    } else if memory == 0 || memory >= SMALL_MARGIN_UNDER {
+        format!(
+            "card memory: CLANCY_VRAM_MARGIN_MB={set}: no margin, the card has {} MB of its own, not under {} MB",
+            memory >> 20,
+            SMALL_MARGIN_UNDER >> 20
+        )
+    } else {
+        format!("card memory: CLANCY_VRAM_MARGIN_MB={set}: no margin (a number of MB turns it on)")
+    }
+}
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -221,6 +309,7 @@ fn look() -> (Option<Figures>, u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
+    small_margin();
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
@@ -1588,6 +1677,61 @@ mod placement_budget_tests {
         assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
         // A large one a thirty-second.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
+    }
+
+    #[test]
+    fn a_small_cards_margin_comes_off_its_budget_before_the_target() {
+        const MB: u64 = 1 << 20;
+        // An 8 GB card's budget of 7300 MB: 6575.9 MB with a margin of 512, 7071.9 without.
+        assert_eq!(target_of(7300 * MB, 512 * MB) / MB, 6575);
+        assert_eq!(target_of(7300 * MB, 0) / MB, 7071);
+        assert_eq!(target_of(7300 * MB, 0), Figures { budget: 7300 * MB, system: 7300 * MB, used: 0 }.target());
+        // A budget the margin would take under 2 GiB keeps its own.
+        assert_eq!(target_of(2200 * MB, 512 * MB), target_of(2200 * MB, 0));
+        assert_eq!(target_of(2560 * MB, 512 * MB) / MB, 2048 - 160);
+        // The most asked: 2048 MB off a budget of 7300.
+        assert_eq!(target_of(7300 * MB, 2048 * MB) / MB, 5087);
+    }
+
+    #[test]
+    fn a_small_cards_margin_is_off_unless_a_number_is_set() {
+        const MB: u64 = 1 << 20;
+        let gb8 = 8192 * MB;
+        // Off by default: unset, empty, a word or 0 give today's target.
+        assert_eq!(small_margin_for(gb8, None), 0);
+        assert_eq!(small_margin_for(gb8, Some("")), 0);
+        assert_eq!(small_margin_for(gb8, Some("on")), 0);
+        assert_eq!(small_margin_for(gb8, Some("-512")), 0);
+        assert_eq!(small_margin_for(gb8, Some("0")), 0);
+        // A number turns it on, at most 2048 MB.
+        assert_eq!(small_margin_for(gb8, Some("512")), 512 * MB);
+        assert_eq!(small_margin_for(gb8, Some(" 300 ")), 300 * MB);
+        assert_eq!(small_margin_for(gb8, Some("9999")), 2048 * MB);
+        assert_eq!(small_margin_for(gb8, Some("18446744073709551615")), 2048 * MB);
+        assert_eq!(small_margin_for(8999 * MB, Some("512")), 512 * MB);
+        // 10, 12 and 16 GB cards, and a card whose memory is not known: none, whatever is asked.
+        assert_eq!(small_margin_for(9000 * MB, Some("512")), 0);
+        assert_eq!(small_margin_for(12 << 30, Some("512")), 0);
+        assert_eq!(small_margin_for(16 << 30, None), 0);
+        assert_eq!(small_margin_for(0, Some("512")), 0);
+    }
+
+    #[test]
+    fn the_margins_line_says_what_was_set_and_why_none() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(
+            margin_line("512", 512 * MB, 8192 * MB),
+            "card memory: CLANCY_VRAM_MARGIN_MB=512: a small card's margin of 512 MB comes off the budget before the \
+             target (8192 MB of the card's own)"
+        );
+        assert_eq!(
+            margin_line("512", 0, 12288 * MB),
+            "card memory: CLANCY_VRAM_MARGIN_MB=512: no margin, the card has 12288 MB of its own, not under 9000 MB"
+        );
+        assert_eq!(
+            margin_line("on", 0, 8192 * MB),
+            "card memory: CLANCY_VRAM_MARGIN_MB=on: no margin (a number of MB turns it on)"
+        );
     }
 
     #[test]

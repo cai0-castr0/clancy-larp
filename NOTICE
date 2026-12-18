@@ -388,6 +388,14 @@ code came from:
   CLANCY_SMALL_HEAPS); and neighbouring texture barriers of a call joined
   (60e4ffd, its 0.7.2, which names frizzynero's Whiskey v0.1.1 for it;
   crates/clancy-gpu/src/barriers.rs, CLANCY_BARRIER_BATCH).
+- Ideas read in jaxe (https://git.gtahub.st/MrEikka/jaxe, by MrEikka,
+  commit a3f6f5c: 8 GB cards held at 88% of the budget) and mandy
+  (https://git.gtahub.st/github/clearfieldswimming.com--leonida--mandy,
+  commit 9d7838bcb by underlight3d, after Darner's small_card_headroom: 512 MB
+  off the budget of cards under 9,000 MiB before planning), both
+  GPL-3.0-or-later, written anew here in 1.10, no code taken: a small card's
+  margin comes off its budget before the layer's target, off unless asked for
+  (crates/clancy-gpu/src/cardmem.rs, CLANCY_VRAM_MARGIN_MB).
 - M-Jardim (Marco, https://github.com/Jardiim, the NVIDIA side of this
   project): in 1.9.3, the lock-order deadlock between the retired objects and
   the retired lists found and fixed (2ac0241), the card wait's 60 s watchdog
