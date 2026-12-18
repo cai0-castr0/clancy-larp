@@ -88,9 +88,19 @@ impl Opt {
             _ if self.def.target == Target::Upscaler && clancy_gpu::dlss::live_change() && clancy_gpu::dlss::live() => {
                 if clancy_gpu::dlss::changes_live(pick.map(|i| self.def.choices[i].value as u32)) {
                     When::Now
+                } else if clancy_gpu::dlss::reset_for_test() {
+                    When::Reset
                 } else {
                     When::Start(clancy_game::settings::UPSCALER_OWN_AT_START)
                 }
+            }
+            // `CLANCY_UPSCALER_LIVE=reset`, for tests: the render size by the
+            // title's frame reset, as before it crashed it.
+            _ if self.def.target == Target::UpscalerScale
+                && clancy_gpu::dlss::reset_for_test()
+                && clancy_gpu::dlss::live() =>
+            {
+                When::Reset
             }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && clancy_gpu::hud_layout::virtual_hud() =>

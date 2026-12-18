@@ -181,21 +181,133 @@ fn resolve(which: u32) -> u32 {
     }
 }
 
+/// What a change of the upscaler while the title runs does
+/// (`CLANCY_UPSCALER_LIVE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Live {
+    /// `0`: every change waits for the next start.
+    Off,
+    /// Unset or on: a change between DLSS, FSR and DittoSR is made at once
+    /// by the layer ([`in_place`]); the others wait for the next start.
+    Upscalers,
+    /// `reset`, for tests: as [`Live::Upscalers`], and the others (the
+    /// render size, to or from the title's own) are made by the title's
+    /// frame reset, as before 1.9.8, whose state is said at each.
+    Reset,
+}
+
+/// [`Live`] from the variable's value.
+fn parse_live(value: Option<&std::ffi::OsStr>) -> Live {
+    match clancy_core::switch::word_in(
+        "CLANCY_UPSCALER_LIVE",
+        value,
+        &["0", "off", "false", "no", "1", "on", "true", "yes", "reset"],
+    ) {
+        Some(w) if ["0", "off", "false", "no"].iter().any(|off| off.eq_ignore_ascii_case(w)) => Live::Off,
+        Some("reset") => Live::Reset,
+        _ => Live::Upscalers,
+    }
+}
+
+fn live_mode() -> Live {
+    static MODE: OnceLock<Live> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_live(std::env::var_os("CLANCY_UPSCALER_LIVE").as_deref());
+        tracing::info!(
+            ?mode,
+            "upscaler: what a change while the title runs does (CLANCY_UPSCALER_LIVE): Upscalers, a change between \
+             DLSS, FSR and DittoSR at once and the others at the next start; Off, all at the next start; Reset \
+             (tests), the others by the title's frame reset"
+        );
+        mode
+    })
+}
+
 /// `CLANCY_UPSCALER_LIVE` (on unless `0`): a change between DLSS, FSR and
 /// DittoSR that keeps the render size is made by the layer while the title
 /// runs, without the title's frame reset (module comment). `0` leaves every
 /// change of the upscaler to the next start, as before. Read once.
 pub fn live_change() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("CLANCY_UPSCALER_LIVE").is_none() || clancy_core::switch::on("CLANCY_UPSCALER_LIVE");
-        tracing::info!(
-            on,
-            "upscaler: a change between DLSS, FSR and DittoSR is made while the title runs, without its frame reset \
-             (CLANCY_UPSCALER_LIVE)"
-        );
-        on
-    })
+    live_mode() != Live::Off
+}
+
+/// `CLANCY_UPSCALER_LIVE=reset`, for tests: the changes that take the
+/// title's frame reset (the render size, to or from the title's own
+/// upscaler) are made while it runs, as before 1.9.8, and the title's state
+/// is said at each reset ([`ResetWatch`]). Its reset crashed the title in
+/// reports; this is to find why.
+pub fn reset_for_test() -> bool {
+    live_mode() == Live::Reset
+}
+
+/// Addresses in the title's image of what is said at each frame reset
+/// (`clancy_game::hooks::ResetWatch`): the reset loop's running and forced
+/// bytes and its blockers, and the render target, its made byte and the
+/// effect the reset's pass callback (`+0x577d3c0`) reads first.
+#[derive(Clone, Copy, Debug)]
+pub struct ResetWatch {
+    pub running: usize,
+    pub forced: usize,
+    pub blockers: usize,
+    pub target: usize,
+    pub target_made: usize,
+    pub effect: usize,
+}
+
+static WATCH: OnceLock<ResetWatch> = OnceLock::new();
+
+/// The title's state at its frame reset can be said ([`say_reset_state`]).
+pub fn reset_watched(watch: ResetWatch) {
+    let _ = WATCH.set(watch);
+}
+
+/// The thread that last raised the title's reset request
+/// ([`render_frame_begins`]), and the what-is-asked it was raised for, said
+/// once each.
+static RAISED_BY: AtomicU32 = AtomicU32::new(0);
+static RAISED_FOR: AtomicU64 = AtomicU64::new(NOT_TAKEN);
+/// A reset ran since the render thread's last frame begin.
+static AFTER_RESET: AtomicBool = AtomicBool::new(false);
+
+fn thread_id() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// Says the title's state around its frame reset ([`ResetWatch`]), the
+/// first 200 times: which thread, whether the reset loop runs and how
+/// (forced, its blockers), and the render target and effect the reset's
+/// pass callback reads first, which a crash there found invalid.
+fn say_reset_state(when: &str) {
+    let Some(w) = WATCH.get() else { return };
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Relaxed) >= 200 {
+        return;
+    }
+    // SAFETY: bytes, a u32 and two pointer-sized words of the title's
+    // mapped image (its data), aligned; read only, never followed.
+    let (running, forced, blockers, target, target_made, effect) = unsafe {
+        (
+            (w.running as *const u8).read_volatile(),
+            (w.forced as *const u8).read_volatile(),
+            (w.blockers as *const u32).read_volatile(),
+            (w.target as *const usize).read_volatile(),
+            (w.target_made as *const u8).read_volatile(),
+            (w.effect as *const usize).read_volatile(),
+        )
+    };
+    tracing::info!(
+        when,
+        thread = thread_id(),
+        raised_by = RAISED_BY.load(Relaxed),
+        running,
+        forced,
+        blockers,
+        target = format_args!("{target:#x}"),
+        target_made,
+        effect = format_args!("{effect:#x}"),
+        "upscaler: the title's frame reset state (its pass callback +0x577d3c0 reads the target, then the effect)"
+    );
 }
 
 /// Whether a change of what the title is answered with, from `taken` to
@@ -348,6 +460,9 @@ fn taken() -> u64 {
 /// A change the layer makes by itself ([`in_place`]) is taken here instead,
 /// and no reset is asked for it.
 pub fn render_frame_begins() {
+    if AFTER_RESET.swap(false, Relaxed) {
+        say_reset_state("the render thread's first frame after the reset");
+    }
     let taken = TAKEN.load(Relaxed);
     if taken == NOT_TAKEN {
         return;
@@ -371,6 +486,10 @@ pub fn render_frame_begins() {
     }
     let request = RESET_REQUEST.load(Relaxed);
     if request != 0 {
+        if RAISED_FOR.swap(asked, Relaxed) != asked {
+            RAISED_BY.store(thread_id(), Relaxed);
+            say_reset_state("the reset request raised");
+        }
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -412,6 +531,8 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    say_reset_state("the reset runs (its second callback)");
+    AFTER_RESET.store(true, Relaxed);
     crate::slotfree::frame_reset();
     crate::cardmem::frame_reset();
     let asked = asked_for();
@@ -2927,7 +3048,22 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod live_change_tests {
-    use super::{DITTO, DLSS, FSR, NOT_TAKEN, OWN, UPSCALER_SHIFT, in_place};
+    use super::{DITTO, DLSS, FSR, Live, NOT_TAKEN, OWN, UPSCALER_SHIFT, in_place, parse_live};
+
+    #[test]
+    fn the_live_change_is_on_unless_switched_off_and_resets_only_when_asked() {
+        let at = |v: &str| parse_live(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(parse_live(None), Live::Upscalers);
+        for on in ["", "1", "on", " TRUE ", "yes", "what"] {
+            assert_eq!(at(on), Live::Upscalers, "{on:?}");
+        }
+        for off in ["0", "off", " Off ", "false", "no"] {
+            assert_eq!(at(off), Live::Off, "{off:?}");
+        }
+        for reset in ["reset", " RESET "] {
+            assert_eq!(at(reset), Live::Reset, "{reset:?}");
+        }
+    }
 
     fn at(upscaler: u32, scale: f32) -> u64 {
         u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
