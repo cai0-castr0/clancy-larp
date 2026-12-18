@@ -576,7 +576,10 @@ code came from:
   native ultrawide output given the share of the interface's 16:9 stage a
   16:9 part of the output takes, so it keeps its shape instead of being
   stretched across the output (crates/clancy-gpu/src/hud_layout.rs
-  viewport_rect).
+  viewport_rect); from commit 3297eaff0 by Logan1h, the radar group of the
+  HUD layout closed at the health heart's round badge, so the badge and the
+  heart stay with the health bar (crates/clancy-gpu/src/draw.rs hud_viewport,
+  next_hud_radar_group, health_badge_colour).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
