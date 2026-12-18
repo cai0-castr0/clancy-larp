@@ -2387,6 +2387,61 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
 }
 
+/// How long [`fence_reads_removed`] asks for the removal reason before it reports without one.
+const REASON_WAIT_MS: u64 = 1_000;
+
+/// The card watch (`crate::stall`) saw the graphics queue's fence read `u64::MAX`, as a removed
+/// device's fences read, at the end of a stall of `stood_ms` it fed the watchdog through, with
+/// `sent` the last value signalled. The runtime says the device removed only seconds later: the
+/// report came 7.5 s (#1287, 01:07:35.9 to 01:07:43.4) and 1.8 s (#1291, 01:10:57.5 to
+/// 01:10:59.3) after the fence read so, the screen standing still meanwhile. Without
+/// device-removed data (`CLANCY_D3D12_DRED`), the reason is asked for up to [`REASON_WAIT_MS`]
+/// and the run is ended then, with the reason if it came. With it on, nothing is done here: the
+/// breadcrumbs and the fault address are given only once the runtime says the device removed, and
+/// the report that waits for that carries them.
+pub(crate) fn fence_reads_removed(stood_ms: u64, sent: u64) {
+    if !removal_by_fence_on(dred_on()) {
+        return;
+    }
+    let Some(host) = host_if_initialized() else { return };
+    let began = now_ms();
+    loop {
+        // Another thread found the removal first: its report ends the run.
+        if lost() || removal_seen() {
+            return;
+        }
+        if removed_reason(&host.device).is_err() {
+            fail(format_args!(
+                "host GPU device removed: the card stood still {stood_ms} ms, then the graphics queue's fence \
+                 read as reached (u64::MAX), as a removed device's fences do"
+            ));
+        }
+        if now_ms().saturating_sub(began) >= REASON_WAIT_MS {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    log_removal_context();
+    fail(format_args!(
+        "host GPU device removed: the card stood still {stood_ms} ms, then the graphics queue's fence read as reached \
+         (u64::MAX, {sent} signalled), as a removed device's fences do; Windows had not said the reason {} ms \
+         later, and the run is ended without waiting for it (CLANCY_D3D12_DRED=1 waits, for the breadcrumbs)",
+        REASON_WAIT_MS
+    ));
+}
+
+/// Whether [`fence_reads_removed`] ends the run: without device-removed data only.
+fn removal_by_fence_on(dred: bool) -> bool {
+    !dred
+}
+
+#[cfg(test)]
+#[test]
+fn a_fence_read_as_reached_ends_the_run_only_without_device_removed_data() {
+    assert!(removal_by_fence_on(false));
+    assert!(!removal_by_fence_on(true), "the breadcrumbs come only once the runtime says removed");
+}
+
 /// The removal reason by name, with what it means, for the failure text.
 /// Windows' own text for DEVICE_RESET says another application sent invalid
 /// commands, which reads as if something else on the PC were to blame (#1216);
