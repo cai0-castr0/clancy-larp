@@ -3770,6 +3770,7 @@ impl State {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::pipeline::note_unmade(self.pipeline as This);
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -5025,6 +5026,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
+            crate::pipeline::note_unmade(self.pipeline as This);
             list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             {
@@ -7791,6 +7793,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::pipeline::note_unmade(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
