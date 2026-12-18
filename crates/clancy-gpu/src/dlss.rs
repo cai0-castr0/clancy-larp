@@ -40,6 +40,15 @@
 //! freed (the cascade shadows' shader instance, for one). Raised on the
 //! render thread at its frame's begin, the request is there at the first test.
 //!
+//! A change between DLSS, FSR and DittoSR that keeps the render size takes
+//! no frame reset ([`in_place`], `CLANCY_UPSCALER_LIVE`): what the title is
+//! answered with changes at the render thread's frame begin, and each
+//! context of the title's makes the new upscaler's side at its next
+//! dispatch ([`Context::follow`]), whose history starts there. The title
+//! keeps its targets, its sizes and its context; nothing of it is made
+//! again. A change to or from the title's own upscaler, or of the render
+//! size, still takes the reset.
+//!
 //! NGX is called by function pointer from the driver's core library
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
 //! Its parameter maps are a C++ interface, called through its table of
@@ -160,12 +169,69 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+    resolve(ASKED_UPSCALER.load(Relaxed))
+}
+
+/// The upscaler that answers when `which` is asked ([`asked_upscaler`]).
+fn resolve(which: u32) -> u32 {
+    match which {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
     }
 }
+
+/// `CLANCY_UPSCALER_LIVE` (on unless `0`): a change between DLSS, FSR and
+/// DittoSR that keeps the render size is made by the layer while the title
+/// runs, without the title's frame reset (module comment). `0` leaves every
+/// change of the upscaler to the next start, as before. Read once.
+pub fn live_change() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_UPSCALER_LIVE").is_none() || clancy_core::switch::on("CLANCY_UPSCALER_LIVE");
+        tracing::info!(
+            on,
+            "upscaler: a change between DLSS, FSR and DittoSR is made while the title runs, without its frame reset \
+             (CLANCY_UPSCALER_LIVE)"
+        );
+        on
+    })
+}
+
+/// Whether a change of what the title is answered with, from `taken` to
+/// `asked` (each an upscaler above a scale, as [`TAKEN`] holds them), can
+/// be made without the title's frame reset: the render size stays and both
+/// are the layer's upscalers, whose contexts follow it at their next
+/// dispatch. A change to or from the title's own upscaler takes another
+/// path of the title's, and a change of size other targets: both take the
+/// reset.
+fn in_place(taken: u64, asked: u64) -> bool {
+    let layer = |u: u32| matches!(u, DLSS | FSR | DITTO);
+    taken != NOT_TAKEN
+        && taken as u32 == asked as u32
+        && layer(upscaler_of(taken))
+        && layer(upscaler_of(asked))
+}
+
+/// Whether asking for `which` ([`ask_upscaler`]'s number, `None` for the
+/// default) while the title runs is taken at once, without the title's frame
+/// reset ([`in_place`]): the layer answers the title's upscaler now and
+/// would answer it with `which` too. For the settings menu.
+pub fn changes_live(which: Option<u32>) -> bool {
+    if !live_change() || !wanted() || NOT_USED.get().is_some() || !RENDER_THREAD.load(Relaxed) {
+        return false;
+    }
+    let to = resolve(which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT));
+    let now = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    in_place(now, u64::from(now as u32) | u64::from(to) << UPSCALER_SHIFT)
+}
+
+/// The upscaler a context could not make while the title ran ([`Context::follow`]):
+/// the one before it went on. Zero for none.
+static CHANGE_REFUSED: AtomicU32 = AtomicU32::new(0);
 
 fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
@@ -237,8 +303,13 @@ pub fn status() -> String {
             .unwrap_or_else(|| clancy_core::i18n::text("status.not_readied"));
         said.push(clancy_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
     }
+    let refused = CHANGE_REFUSED.load(Relaxed);
+    if refused != 0 && refused == upscaler() {
+        said.push(clancy_core::i18n::format("status.upscaler_change_refused", &[&name(refused)]));
+    }
     match TAKEN.load(Relaxed) {
-        taken if taken != NOT_TAKEN && taken != asked_for() => {
+        // (One the layer makes by itself is taken at the next frame's begin.)
+        taken if taken != NOT_TAKEN && taken != asked_for() && !(live_change() && in_place(taken, asked_for())) => {
             let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
             said.push(clancy_core::i18n::text(key).to_owned());
         }
@@ -273,10 +344,33 @@ fn taken() -> u64 {
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
+///
+/// A change the layer makes by itself ([`in_place`]) is taken here instead,
+/// and no reset is asked for it.
 pub fn render_frame_begins() {
-    let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if taken == NOT_TAKEN {
+        return;
+    }
+    let asked = asked_for();
+    if taken == asked {
+        return;
+    }
+    if live_change() && in_place(taken, asked) {
+        if TAKEN.compare_exchange(taken, asked, Relaxed, Relaxed).is_ok() {
+            LIVE_CHANGES.fetch_add(1, Relaxed);
+            tracing::info!(
+                from = name(upscaler_of(taken)),
+                to = name(upscaler_of(asked)),
+                scale = f32::from_bits(asked as u32),
+                "upscaler: changed while the title runs, without its frame reset; its context takes the new one at \
+                 its next dispatch (CLANCY_UPSCALER_LIVE)"
+            );
+        }
+        return;
+    }
+    let request = RESET_REQUEST.load(Relaxed);
+    if request != 0 {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -1370,8 +1464,18 @@ struct Context {
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
-    /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
-    fsr: Option<crate::fsr::Context>,
+    /// What the title described at the context's making, for the FSR side
+    /// of a change while it runs ([`Context::follow`]).
+    made: crate::fsr::Made,
+    /// The upscaler that answers this context's dispatches now: [`DLSS`],
+    /// [`FSR`] or [`DITTO`].
+    upscaler: AtomicU32,
+    /// An upscaler whose side could not be made for a change while the
+    /// title runs: not tried again on this context. Zero for none.
+    refused_change: AtomicU32,
+    /// For FSR or DittoSR: the runtime's side ([`crate::fsr`]); none, for
+    /// DLSS. Taken by a copy for each query and dispatch ([`Context::fsr`]).
+    fsr: Mutex<Option<crate::fsr::Context>>,
     /// Optional DLSS Ray Reconstruction feature (`CLANCY_DLSS_RR=1`).
     rr_feature: Mutex<Option<Arc<crate::dlssd::Feature>>>,
     /// Last refused RR create request `(render, output, auto_exposure)`.
@@ -1386,6 +1490,95 @@ struct Context {
     sr_has_feature: AtomicBool,
     /// Consecutive successful DLSS-RR evaluations (hysteresis before releasing idle SR).
     rr_streak: AtomicU32,
+}
+
+/// Changes of upscaler made while the title ran, without its frame reset
+/// ([`render_frame_begins`]), and the contexts that followed one
+/// ([`Context::follow`]), since the start.
+static LIVE_CHANGES: AtomicU64 = AtomicU64::new(0);
+static FOLLOWED: AtomicU64 = AtomicU64::new(0);
+
+/// The FidelityFX runtime of `upscaler` ([`FSR`] or [`DITTO`]).
+fn library(upscaler: u32) -> crate::ffx::Library {
+    if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd }
+}
+
+impl Context {
+    /// The FSR side as it is now: a copy, which keeps the runtime's context
+    /// for the caller's use whatever a change does meanwhile.
+    fn fsr(&self) -> Option<crate::fsr::Context> {
+        self.fsr.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Before a dispatch: where what the title is answered with names
+    /// another of the layer's upscalers than the one this context runs (a
+    /// change while the title runs, [`render_frame_begins`]), that one's
+    /// side is made here and the old one's let go. What the old side
+    /// recorded keeps it alive until its lists have run (their holds). The
+    /// new side's history starts at its first dispatch: a DLSS feature is
+    /// made then with none, and an FSR or DittoSR context is made to
+    /// restart. A side that cannot be made leaves the old one, said, and is
+    /// not tried again on this context.
+    fn follow(&self) {
+        let want = match TAKEN.load(Relaxed) {
+            NOT_TAKEN => return,
+            taken => upscaler_of(taken),
+        };
+        let unchanged = |now: u32| {
+            want == now || !matches!(want, DLSS | FSR | DITTO) || self.refused_change.load(Relaxed) == want || !ready(want)
+        };
+        if unchanged(self.upscaler.load(Relaxed)) {
+            return;
+        }
+        let _zone = clancy_tracy::zone!("upscaler: change while the title runs");
+        let mut side = self.fsr.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock: a dispatch of another thread may have followed first.
+        let now = self.upscaler.load(Relaxed);
+        if unchanged(now) {
+            return;
+        }
+        let old_side = match want {
+            FSR | DITTO => {
+                let (fsr, code) = crate::fsr::create(library(want), &self.made, true);
+                if code != FFX_OK {
+                    drop(side);
+                    self.refused_change.store(want, Relaxed);
+                    CHANGE_REFUSED.store(want, Relaxed);
+                    tracing::error!(
+                        from = name(now),
+                        to = name(want),
+                        result = code,
+                        "upscaler: the new upscaler's context could not be made while the title runs; the one before \
+                         it goes on until the next start"
+                    );
+                    return;
+                }
+                side.replace(fsr)
+            }
+            _ => side.take(),
+        };
+        // The old DLSS side: its features, released once their lists ran.
+        let (old_feature, old_rr) = if now == DLSS {
+            self.sr_has_feature.store(false, Relaxed);
+            self.rr_has_state.store(false, Relaxed);
+            self.last_was_rr.store(false, Relaxed);
+            self.rr_streak.store(0, Relaxed);
+            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.rr_refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            (
+                self.feature.lock().unwrap_or_else(|e| e.into_inner()).take(),
+                self.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            )
+        } else {
+            (None, None)
+        };
+        self.upscaler.store(want, Relaxed);
+        drop(side);
+        // Let go outside the locks: a feature's drop takes the NGX lock.
+        drop((old_side, old_feature, old_rr));
+        FOLLOWED.fetch_add(1, Relaxed);
+        tracing::info!(from = name(now), to = name(want), "upscaler: the title's context runs the new upscaler from this dispatch on");
+    }
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1503,10 +1696,10 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
         OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
+    let made = crate::fsr::made_of(desc);
     let (fsr, code) = match upscaler {
         FSR | DITTO => {
-            let library = if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd };
-            let (fsr, code) = crate::fsr::create(library, desc);
+            let (fsr, code) = crate::fsr::create(library(upscaler), &made, false);
             (Some(fsr), code)
         }
         _ => (None, FFX_OK),
@@ -1518,7 +1711,10 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
-        fsr,
+        made,
+        upscaler: AtomicU32::new(upscaler),
+        refused_change: AtomicU32::new(0),
+        fsr: Mutex::new(fsr),
         rr_feature: Mutex::new(None),
         rr_refused: Mutex::new(None),
         rr_history: History::default(),
@@ -1592,8 +1788,8 @@ pub unsafe extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) ->
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
-        if let Some(fsr) = &ctx.fsr
-            && let Some(code) = crate::fsr::query(fsr, desc)
+        if let Some(fsr) = ctx.fsr()
+            && let Some(code) = crate::fsr::query(&fsr, desc)
         {
             let i = match header_type(desc) {
                 QUERY_PHASE_COUNT => 0,
@@ -2137,6 +2333,8 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     }
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
+    ctx.follow();
+    let fsr = ctx.fsr();
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
@@ -2149,7 +2347,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         resource(0x138),
     );
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -2159,7 +2357,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
-    if dispatch_flags != 0 && ctx.fsr.is_none() {
+    if dispatch_flags != 0 && fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
@@ -2185,7 +2383,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
-                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
+                upscaler = name(ctx.upscaler.load(Relaxed)),
                 "upscaler: the title's first upscaler dispatch"
             );
         }
@@ -2201,7 +2399,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         pre_exposure,
         frame_ms,
     );
-    if let Some(fsr) = &ctx.fsr {
+    if let Some(fsr) = &fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
@@ -2705,7 +2903,7 @@ pub(crate) fn report(frames: f64) {
          with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
-         with FidelityFX",
+         with FidelityFX, {} upscaler changes without a frame reset followed by {} contexts",
         per(&EVALUATED),
         per(&FAILED),
         per(&RESETS),
@@ -2722,7 +2920,38 @@ pub(crate) fn report(frames: f64) {
         CREATED.load(Relaxed),
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
+        LIVE_CHANGES.load(Relaxed),
+        FOLLOWED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod live_change_tests {
+    use super::{DITTO, DLSS, FSR, NOT_TAKEN, OWN, UPSCALER_SHIFT, in_place};
+
+    fn at(upscaler: u32, scale: f32) -> u64 {
+        u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
+    }
+
+    #[test]
+    fn a_change_between_the_layers_upscalers_at_one_render_size_takes_no_reset() {
+        for (from, to) in [(FSR, DITTO), (DITTO, FSR), (DLSS, DITTO), (DITTO, DLSS), (DLSS, FSR), (FSR, DLSS)] {
+            for scale in [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
+                assert!(in_place(at(from, scale), at(to, scale)), "{from} -> {to} at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_to_or_from_the_titles_own_or_of_the_render_size_takes_the_reset() {
+        assert!(!in_place(at(FSR, 0.5), at(OWN, 0.5)));
+        assert!(!in_place(at(OWN, 0.5), at(FSR, 0.5)));
+        assert!(!in_place(at(OWN, 0.5), at(DLSS, 0.5)));
+        assert!(!in_place(at(FSR, 0.5), at(DITTO, 2.0 / 3.0)));
+        assert!(!in_place(at(DLSS, 0.5), at(DLSS, 2.0 / 3.0)));
+        // Before the title first asked there is nothing to change in place.
+        assert!(!in_place(NOT_TAKEN, at(FSR, 0.5)));
+    }
 }
 
 #[cfg(test)]

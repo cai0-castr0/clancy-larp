@@ -193,8 +193,10 @@ repository.
   the full one also the CPU's and the graphics card's load and clocks, the
   card's temperature, fan and power draw (as far as the driver reports them)
   and the video memory.
-- The upscaler and its mode chosen in F10 take effect at the next start:
-  changing them while playing crashed the game. The game's own graphics
+- In F10, a change between DLSS, FSR and DittoSR takes effect at once. The
+  upscaler mode, and a change to or from the game's own upscaler (off), take
+  effect at the next start: changing them while playing crashed the game.
+  The game's own graphics
   options in F10 (global illumination, reflections, mirrors...) are still
   untested: changing them while playing
   can spoil the picture or the frame rate; restart the game after one.

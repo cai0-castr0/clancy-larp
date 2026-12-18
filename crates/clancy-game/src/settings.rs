@@ -227,6 +227,14 @@ pub fn size_of(v: f64) -> (u32, u32) {
 /// that take a frame reset were changed live in reports without a crash.
 pub const UPSCALER_AT_START: &str = "the title's frame reset for a change while it runs crashed it";
 
+/// Why a change of the upscaler to or from the title's own waits for the
+/// next start where the layer changes DLSS, FSR and DittoSR among
+/// themselves while the title runs (`clancy_gpu::dlss::changes_live`): the
+/// title's own takes another path of the title's, made again only by its
+/// frame reset ([`UPSCALER_AT_START`]). An upscaler this PC does not have
+/// is the title's own.
+pub const UPSCALER_OWN_AT_START: &str = "a change to or from the title's own upscaler (off, or one this PC does not have) takes the title's frame reset, which crashed it; DLSS, FSR and DittoSR change among themselves at once";
+
 /// Why the see-through tinted shadows, the long shadows and the particle
 /// shadows wait for the next start. Each frame the shadow pass (+0x7b4fc0)
 /// sets a flag from the settings (+0x7b57c0) and, when set, reads a

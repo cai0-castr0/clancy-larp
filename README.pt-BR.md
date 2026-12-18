@@ -142,9 +142,10 @@ a ajuda de linha de comando e fecha.
   SDR/HDR); **F9** mostra o painel de desempenho.
 - **F6** solta e recaptura o mouse; **[** e **]** mudam a sensibilidade;
   **F7** liga e desliga a primeira pessoa.
-- O upscaler e o modo dele (nativo, qualidade, desempenho...) escolhidos no
-  F10 passam a valer na próxima abertura do jogo: trocá-los com o jogo
-  rodando derrubava o jogo.
+- No F10, a troca entre DLSS, FSR e DittoSR vale na hora. O modo do upscaler
+  (nativo, qualidade, desempenho...) e a troca para o upscaler do próprio
+  jogo ou a saída dele (desligado) passam a valer na próxima abertura do
+  jogo: trocá-los com o jogo rodando derrubava o jogo.
 - As **opções gráficas do próprio jogo** no F10 (iluminação global, reflexos,
   espelhos...) ainda estão em teste: trocá-las com o jogo rodando pode
   estragar a imagem ou derrubar o FPS. Depois de mudar uma delas, reinicie o
