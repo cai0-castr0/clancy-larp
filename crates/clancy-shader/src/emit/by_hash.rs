@@ -650,12 +650,13 @@ pub(super) fn hash(c: &Container) -> u64 {
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
-/// A form an AMD host gives single programs only when a switch names them, to compare in the
-/// title against the form every other program keeps (each switch: program hashes of 16 hex
-/// digits, `0x` allowed, separated by commas; unset or with no hash in it, no program). The
-/// switches are not among the host's settings (`key::host_settings`): a program's own key holds
-/// the forms asked for it ([`rules_for`]), so naming a program translates that program alone
-/// again and leaves every other program's key as it was. No other host reads them.
+/// A form an AMD host gives single programs when a switch names them, to compare in the title
+/// against the form every other program keeps (each switch: program hashes of 16 hex digits,
+/// `0x` allowed, separated by commas; unset or with no hash in it, no program), and a few
+/// programs by default ([`DEFAULT_KILLS_GO_ON`]). The switches are not among the host's
+/// settings (`key::host_settings`): a program's own key holds the forms asked for it
+/// ([`rules_for`]), so naming a program translates that program alone again and leaves every
+/// other program's key as it was. No other host reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AmdFix {
     /// `CLANCY_AMD_PLAIN_HEAP_INDEX`: heap indices without the non-uniform mark are used as the
@@ -696,13 +697,70 @@ impl AmdFix {
         }
     }
 
-    /// The programs the switch names, in order (read once).
-    fn programs(self) -> &'static [u64] {
-        static READ: [std::sync::OnceLock<Vec<u64>>; 3] =
+    /// The programs the switch names, in order, and whether it turns the defaults off (read once).
+    fn read(self) -> &'static (Vec<u64>, bool) {
+        static READ: [std::sync::OnceLock<(Vec<u64>, bool)>; 3] =
             [std::sync::OnceLock::new(), std::sync::OnceLock::new(), std::sync::OnceLock::new()];
         let at = AmdFix::ALL.iter().position(|&f| f == self).expect("listed");
-        READ[at].get_or_init(|| parse_programs(std::env::var(self.switch()).ok().as_deref()))
+        READ[at].get_or_init(|| {
+            let value = std::env::var(self.switch()).ok();
+            (parse_programs(value.as_deref()), defaults_off(value.as_deref()))
+        })
     }
+
+    /// The programs the switch names, in order.
+    fn programs(self) -> &'static [u64] {
+        &self.read().0
+    }
+}
+
+/// The pixel programs an AMD host gives [`AmdFix::KillsGoOn`] without the switch naming them:
+/// those the device-removed reports of RX 7000 cards stop on, in order. Each is in the form
+/// whose kill asks the quad's four lanes whether one is live (`isHelperLane`, four
+/// `QuadReadLaneAt`) and has the lanes of a quad without one leave there (`discard`, `ret`), the
+/// form `CLANCY_NO_LIVE_QUADS` takes five other programs out of after they hung RX 6000, RX 7000
+/// and RX 9000 cards. With DRED on, the oldest unfinished command of the list that stood was a
+/// draw with one of these in 30 of 31 stops of two players (#1228): `d42a2d8a9d2c954a` (with the
+/// mesh program `38ad582f523fd7cf`) 15 of 16 times on an RX 7600S, from 1.9.6 to 1.9.9, and 5 of
+/// 15 on an RX 7900 XT; `6590393ed93ff071` (with `9bfc2a16c35cb95b`, an indirect mesh draw) 8 of
+/// 15 on that RX 7900 XT and once on the RX 7600S; `b5640b1075483a54` once. Neither program of
+/// the stopping draw has a loop or a barrier.
+///
+/// That form of [`AmdFix::KillsGoOn`] is exact: the lanes of a quad with a live lane go on as
+/// before, so derivatives are the same, and the killed ones are discarded at the export.
+/// Not on RDNA 2 hosts (no report there names these programs, and their translations stay as
+/// they were) nor under Wine (vkd3d-proton and RADV run the first form). `CLANCY_AMD_KILLS_GO_ON=0`
+/// turns the defaults off.
+pub(crate) const DEFAULT_KILLS_GO_ON: [u64; 3] = [
+    0x6590_393e_d93f_f071,
+    0xb564_0b10_7548_3a54,
+    0xd42a_2d8a_9d2c_954a,
+];
+
+/// The words that turn a switch's defaults off, as one entry of its value (case aside).
+const DEFAULTS_OFF: [&str; 5] = ["0", "off", "none", "false", "no"];
+
+/// Whether a switch's value turns its defaults off: one of its entries is a word of
+/// [`DEFAULTS_OFF`] (`0`, or `0,<hash>` to name programs without the defaults).
+fn defaults_off(value: Option<&str>) -> bool {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .any(|t| DEFAULTS_OFF.contains(&t.as_str()))
+}
+
+/// The [`AmdFix`]es an AMD host gives the program `h` by default, as bits: an RDNA 2 host or
+/// one under Wine none, nor one whose switch turns them off (`off`, per fix bit).
+fn default_fixes(h: u64, rdna2: bool, wine: bool, off: impl Fn(AmdFix) -> bool) -> u64 {
+    if rdna2 || wine {
+        return 0;
+    }
+    let mut bits = 0;
+    if !off(AmdFix::KillsGoOn) && DEFAULT_KILLS_GO_ON.binary_search(&h).is_ok() {
+        bits |= AmdFix::KillsGoOn.bit();
+    }
+    bits
 }
 
 /// The program hashes of a switch's value, in order and each once; what is not a hash of 16 hex
@@ -736,8 +794,9 @@ pub(crate) fn set_test_amd_fixes(bits: Option<u64>) -> Option<u64> {
     TEST_AMD_FIXES.replace(bits)
 }
 
-/// The [`AmdFix`]es the switches ask for the program `h` on this host, as bits: none on a host
-/// that is not AMD's, and none for a program no switch names.
+/// The [`AmdFix`]es the switches ask for the program `h` on this host, with those it has by
+/// default ([`default_fixes`]), as bits: none on a host that is not AMD's, and none for a
+/// program no switch names and no default takes.
 fn amd_fixes_of(h: u64) -> u64 {
     #[cfg(test)]
     if let Some(bits) = TEST_AMD_FIXES.get() {
@@ -746,10 +805,11 @@ fn amd_fixes_of(h: u64) -> u64 {
     if h == 0 || !super::lower::host_is_amd() {
         return 0;
     }
-    AmdFix::ALL
+    let named = AmdFix::ALL
         .iter()
         .filter(|f| f.programs().binary_search(&h).is_ok())
-        .fold(0, |bits, f| bits | f.bit())
+        .fold(0, |bits, f| bits | f.bit());
+    named | default_fixes(h, super::lower::host_rdna2(), super::on_wine(), |f| f.read().1)
 }
 
 /// Whether `fix` is asked for the program `h` on this host.
@@ -1692,6 +1752,52 @@ mod tests {
             parse_programs(Some(" 3F1C61D954B46F31 , 0x0000000000000001,junk,3f1c61d954b46f31")),
             vec![1, 0x3f1c_61d9_54b4_6f31]
         );
+    }
+
+    /// The programs RX 7000 reports stop on get the kills-going-on form by default on an AMD host
+    /// that is neither RDNA 2 nor under Wine, and only they and only that form; `0` in the
+    /// switch turns the defaults off, and a hash beside it is still named.
+    #[test]
+    fn kills_go_on_by_default_for_the_reported_programs_on_rdna3_and_later() {
+        const D42A: u64 = 0xd42a_2d8a_9d2c_954a;
+        const OTHER: u64 = 0x3f1c_61d9_54b4_6f31;
+        assert!(DEFAULT_KILLS_GO_ON.windows(2).all(|w| w[0] < w[1]), "searched: keep it in order");
+        assert!(DEFAULT_KILLS_GO_ON.contains(&D42A));
+        let on = |_: AmdFix| false;
+        for &h in &DEFAULT_KILLS_GO_ON {
+            assert_eq!(default_fixes(h, false, false, on), AmdFix::KillsGoOn.bit(), "{h:016x}");
+            // RDNA 2 and Wine keep the form they had.
+            assert_eq!(default_fixes(h, true, false, on), 0);
+            assert_eq!(default_fixes(h, false, true, on), 0);
+            // the switch's `0` turns the default off; another fix's switch does not
+            assert_eq!(default_fixes(h, false, false, |f| f == AmdFix::KillsGoOn), 0);
+            assert_eq!(default_fixes(h, false, false, |f| f == AmdFix::ClampHdr), AmdFix::KillsGoOn.bit());
+        }
+        assert_eq!(default_fixes(OTHER, false, false, on), 0);
+        assert_eq!(default_fixes(0, false, false, on), 0);
+        for off in ["0", " OFF ", "none", "false", "No", "0,3f1c61d954b46f31", "3f1c61d954b46f31, 0"] {
+            assert!(defaults_off(Some(off)), "{off:?}");
+        }
+        for keep in [None, Some(""), Some("3f1c61d954b46f31"), Some("all"), Some("00")] {
+            assert!(!defaults_off(keep), "{keep:?}");
+        }
+        assert_eq!(parse_programs(Some("0,3f1c61d954b46f31")), vec![OTHER]);
+    }
+
+    /// A program that gets a fix by default is keyed as one the switch names for it: the same
+    /// digest (tag 18), apart from the one it had without.
+    #[test]
+    fn a_default_fix_keys_the_program_as_the_switch_would() {
+        const D42A: u64 = 0xd42a_2d8a_9d2c_954a;
+        let before = set_test_amd_fixes(Some(0));
+        let plain = rules_digest(D42A, None, Rules::default(), false, None);
+        set_test_amd_fixes(Some(default_fixes(D42A, false, false, |_| false)));
+        let by_default = rules_digest(D42A, None, Rules::default(), false, None);
+        set_test_amd_fixes(Some(AmdFix::KillsGoOn.bit()));
+        let named = rules_digest(D42A, None, Rules::default(), false, None);
+        set_test_amd_fixes(before);
+        assert_eq!(by_default, named);
+        assert_ne!(by_default, plain);
     }
 
     /// The fixes a switch asks for a program reach that program's digest (tag 18), each its
