@@ -353,7 +353,7 @@
         "setting.hdr_paper_white.label": "HDR 纸白亮度（尼特）",
         "setting.hdr_peak_nits.about": "告知游戏的显示器峰值亮度，游戏的 HDR 色调映射以此为目标。默认为显示器报告的数值。",
         "setting.hdr_peak_nits.label": "HDR 峰值亮度（尼特）",
-        "setting.heat_haze.about": "实验性：炎热天气里道路上方和远处热空气的扭曲波动。关闭即可去除。尚未在游戏中确认。仅限游戏版本 1.0.2.1。",
+        "setting.heat_haze.about": "实验性：炎热天气里道路上方和远处热空气的扭曲波动。关闭即可去除。仅限游戏版本 1.0.2.1。",
         "setting.heat_haze.label": "热浪扭曲",
         "setting.hud_placement.about": "原生超宽屏输出时的实验性雷达位置。",
         "setting.hud_placement.label": "HUD 位置",
