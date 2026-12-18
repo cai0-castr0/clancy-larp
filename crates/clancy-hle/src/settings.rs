@@ -76,7 +76,32 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        self.when_to(self.wanted, live)
+    }
+
+    /// When a change to `pick` takes effect in this run: as [`Self::when`],
+    /// except for the upscaler, which the layer changes at once between its
+    /// own (DLSS, FSR, DittoSR) and only at the next start to or from the
+    /// title's (`clancy_gpu::dlss::changes_live`).
+    fn when_to(&self, pick: Pick, live: bool) -> When {
         match self.def.when {
+            _ if self.def.target == Target::Upscaler && clancy_gpu::dlss::live_change() && clancy_gpu::dlss::live() => {
+                if clancy_gpu::dlss::changes_live(pick.map(|i| self.def.choices[i].value as u32)) {
+                    When::Now
+                } else if clancy_gpu::dlss::reset_for_test() {
+                    When::Reset
+                } else {
+                    When::Start(clancy_game::settings::UPSCALER_OWN_AT_START)
+                }
+            }
+            // `CLANCY_UPSCALER_LIVE=reset`, for tests: the render size by the
+            // title's frame reset, as before it crashed it.
+            _ if self.def.target == Target::UpscalerScale
+                && clancy_gpu::dlss::reset_for_test()
+                && clancy_gpu::dlss::live() =>
+            {
+                When::Reset
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && clancy_gpu::hud_layout::virtual_hud() =>
             {

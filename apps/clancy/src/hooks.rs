@@ -2218,6 +2218,7 @@ pub fn frame_reset_for_hud(base: usize, mode: &clancy_game::hooks::UpscalerMode)
     match unsafe { clancy_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
         Ok(()) => {
             clancy_hle::dlss::reset_hooked(base + mode.reset_request);
+            watch_reset(base, &mode.reset_watch);
             true
         }
         Err(e) => {
@@ -2331,6 +2332,7 @@ pub fn upscaler_mode(base: usize, mode: &clancy_game::hooks::UpscalerMode) -> bo
             match unsafe { clancy_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
                 Ok(()) => {
                     clancy_hle::dlss::reset_hooked(base + mode.reset_request);
+                    watch_reset(base, &mode.reset_watch);
                     tracing::debug!(
                         "hook: frame_reset_cb_output_render_size at title+{:#x} (CLANCY_UPSCALER): the settings' \
                          upscaler and render size taken at the title's frame reset",
@@ -3444,4 +3446,17 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
     }
+}
+
+/// The title's state at each frame reset, said by `clancy_hle::dlss`
+/// (`clancy_game::hooks::ResetWatch`).
+fn watch_reset(base: usize, w: &clancy_game::hooks::ResetWatch) {
+    clancy_hle::dlss::reset_watched(clancy_hle::dlss::ResetWatch {
+        running: base + w.running,
+        forced: base + w.forced,
+        blockers: base + w.blockers,
+        target: base + w.target,
+        target_made: base + w.target_made,
+        effect: base + w.effect,
+    });
 }
