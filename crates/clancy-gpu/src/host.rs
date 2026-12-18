@@ -3663,7 +3663,14 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                tracing::info!("device-removed data on (CLANCY_D3D12_DRED): breadcrumbs and page faults");
+                if std::env::var_os("CLANCY_D3D12_DRED").is_some() {
+                    tracing::info!("device-removed data on (CLANCY_D3D12_DRED): breadcrumbs and page faults");
+                } else {
+                    tracing::info!(
+                        "device-removed data on by default on an Intel card: breadcrumbs and page faults \
+                         (CLANCY_D3D12_DRED=0 turns it off)"
+                    );
+                }
             } else {
                 tracing::warn!("device-removed data asked (CLANCY_D3D12_DRED) but this D3D12 gave no settings for it");
             }
@@ -5046,13 +5053,54 @@ fn record_twin_copy(
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 ///
-/// Off unless `CLANCY_D3D12_DRED=1`. It was on by default in the 1.9.9 work, and in 1.9.8 for
-/// three days after a run the card ended: a player's RX 6650 XT ran at 18 fps instead of 30 at
-/// every start of those days with it on (not measured apart from the rest), so a removal no
-/// longer turns it on by itself.
+/// A set `CLANCY_D3D12_DRED` wins (an empty value is off). Unset, it is on only when the card the
+/// layer will run on is an Intel one under Windows ([`dred_default`]) and off on every other card.
+/// It was on by default in the 1.9.9 work, and in 1.9.8 for three days after a run the card ended:
+/// a player's RX 6650 XT ran at 18 fps instead of 30 at every start of those days with it on (not
+/// measured apart from the rest), so a removal no longer turns it on by itself. On Intel Arc the
+/// cards of the 1.9.9 reports stopped with the workarounds of `crate::arc` on and no breadcrumbs
+/// to say where, and most of those players' runs end in a removal; there a report that names the
+/// stopped command is worth its cost.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| clancy_core::switch::on("CLANCY_D3D12_DRED"))
+    *ON.get_or_init(|| {
+        let set = std::env::var_os("CLANCY_D3D12_DRED").is_some();
+        dred_for(set, clancy_core::switch::on("CLANCY_D3D12_DRED"), dred_default)
+    })
+}
+
+/// [`dred_on`] of a variable that is `set` (and then reads `said`), with `intel` asked only when it
+/// is not.
+fn dred_for(set: bool, said: bool, intel: impl FnOnce() -> bool) -> bool {
+    if set { said } else { intel() }
+}
+
+/// Whether the card the layer will run on is an Intel one under native Windows: the first
+/// hardware adapter in the order [`select_host_adapter`] tries them (high performance first), by
+/// the card's own vendor id (`crate::realcard`). Asked before the device is made, as the
+/// device-removed data settings must be.
+fn dred_default() -> bool {
+    if on_wine() {
+        return false;
+    }
+    // SAFETY: plain DXGI enumeration; nothing is kept.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) =
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        {
+            idx += 1;
+            let Ok(desc) = crate::realcard::desc1(&adapter) else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            return desc.VendorId == 0x8086;
+        }
+    }
+    false
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -21027,6 +21075,15 @@ pub(crate) mod wait_test_support;
 
 #[cfg(test)]
 mod switch_tests {
+    /// A set `CLANCY_D3D12_DRED` wins without asking for the card; unset, the card decides.
+    #[test]
+    fn dred_is_on_by_default_only_on_the_card_asked_for() {
+        assert!(!super::dred_for(true, false, || panic!("the card asked for a set value")));
+        assert!(super::dred_for(true, true, || panic!("the card asked for a set value")));
+        assert!(super::dred_for(false, false, || true));
+        assert!(!super::dred_for(false, false, || false));
+    }
+
     use std::sync::{Arc, Mutex};
 
     use tracing::span::{Attributes, Id, Record};
