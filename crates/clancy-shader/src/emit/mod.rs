@@ -1250,6 +1250,21 @@ fn choose_form(
         }
     }
     let original = emit_program(c, native, p, st, io, res);
+    if native.stage == HwStage::Cs
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::IEEE_WAVE)
+    {
+        // A host lane cannot have a MODE bit of its own (AMD hosts only, where MODE.IEEE is
+        // followed): the program as it is, with every lane branch made wave-wide, those that
+        // choose a register written to MODE too.
+        let wide: Vec<_> = lower::ieee_lane_branches(st).collect();
+        if !wide.is_empty() && wide.iter().all(|&b| st.wave_any[b].is_some()) {
+            let (form, wave) = widen_with(c, native, p, false, wide, Some((st, io, res)))?;
+            if !(native.wave64 && host_uses_wave32() && wave == Some(64)) {
+                return Ok(form);
+            }
+        }
+        return original.map(|(form, _)| form);
+    }
     // A console wave64 compute program on a host that runs the console's waves (64 lanes,
     // AMD) refused where not every lane runs: once more without its early-outs, then
     // without its skips, as the 32-lane forms below do. Both forms are the program as it

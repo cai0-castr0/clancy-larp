@@ -571,6 +571,12 @@ code came from:
   own picture shown in place of the generated ones, behind
   CLANCY_FG_RESET_KEPT (crates/clancy-gpu/src/dlssfg.rs present,
   kept_at_reset).
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  1.10, the shader translator's batch for AMD cards, on AMD hosts only: from
+  commit 5f05d69bf (#4694), v_med3_f32 ordering NaNs by the MODE.IEEE bit
+  the program writes, the bit followed through the IR and its control flow
+  (crates/clancy-shader/src/ir.rs Reg::ModeIeee, gfx10/mod.rs mode_bits,
+  emit/lower.rs FloatMode, IeeeUses, med3_ieee, emit/mod.rs choose_form).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
