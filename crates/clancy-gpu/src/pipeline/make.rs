@@ -98,6 +98,9 @@ pub(crate) struct Pending {
     /// Its pixel program is one of the title's culling passes, by its name
     /// ([`Pending::draws_cull_chain`]); found at the first look.
     cull: OnceLock<bool>,
+    /// A draw or dispatch with it was dropped as it will never have a host
+    /// pipeline, and that was looked at ([`said_unmade`]).
+    unmade_said: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -155,6 +158,7 @@ impl Pending {
             first: AtomicBool::new(false),
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
+            unmade_said: AtomicBool::new(false),
         }
     }
 
@@ -180,6 +184,7 @@ impl Pending {
             first: AtomicBool::new(false),
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
+            unmade_said: AtomicBool::new(false),
         }
     }
 
@@ -477,9 +482,7 @@ impl Pending {
             .get_or_init(|| self.shaders.iter().any(|s| s.stage == "pixel" && cull_chain_named(&s.container)))
     }
 
-    /// Its shaders with the title's names for them, from their containers
-    /// (diagnostics).
-    #[cfg(feature = "diagnostics")]
+    /// Its shaders with the title's names for them, from their containers.
     fn named(&self) -> String {
         let named: Vec<String> = self
             .shaders
@@ -709,6 +712,62 @@ pub(crate) fn note_dropped(p: &Pending) {
         lasting = p.lasting(),
         shaders = %p.named(),
         "pipeline: a draw or dispatch dropped while it is being made (the first with this pipeline)"
+    );
+}
+
+/// Why a pipeline answered as not made has no host pipeline, for the line of
+/// [`said_unmade`]: the driver's compiler crashed on it in an earlier run
+/// (`warm-bad.txt`), a rule leaves it out (`left_out`), programs of it that do
+/// not translate; else the host refused it or its making panicked (each said
+/// at the time with a warning or an error).
+fn unmade_reason(warm_bad: bool, left_out: Option<&str>, untranslated: &[String]) -> String {
+    if warm_bad {
+        "the driver's compiler crashed on it before (warm-bad.txt)".to_owned()
+    } else if let Some(why) = left_out {
+        format!("left out: {why}")
+    } else if !untranslated.is_empty() {
+        format!("does not translate: {}", untranslated.join(" + "))
+    } else {
+        "the host refused it, or its making panicked".to_owned()
+    }
+}
+
+/// Whether `key` is said for the first time: the title may create one
+/// pipeline (one key) as many objects, each with its own [`Pending`].
+fn first_of_key(said: &Mutex<BTreeSet<String>>, key: &str) -> bool {
+    let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
+    !said.contains(key) && said.insert(key.to_owned())
+}
+
+/// A draw or dispatch with `p` was dropped as it has no host pipeline. Where
+/// that is for good (answered as not made: a later frame changes nothing),
+/// the first such drop of each pipeline is said at info, with its programs
+/// and why, so a log names the pipelines behind the frame line's "dropped per
+/// frame" count. Not said while it is being made (`ready` waits for it, or
+/// the wait budget's own lines say it). After the first, one atomic load.
+pub(crate) fn said_unmade(p: &Pending) {
+    if !matches!(p.made.get(), Some(None))
+        || p.unmade_said.load(Ordering::Relaxed)
+        || p.unmade_said.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if !first_of_key(&SAID, &p.key) {
+        return;
+    }
+    let untranslated: Vec<String> = p
+        .shaders
+        .iter()
+        .filter(|s| matches!(s.translated.get(), Some(None)))
+        .map(|s| format!("{} {}", s.stage, s.hash))
+        .collect();
+    let reason = unmade_reason(is_bad_key(&p.key), left_out(&p.shaders), &untranslated);
+    tracing::info!(
+        pipeline = %p.key,
+        shaders = %p.named(),
+        reason,
+        "pipeline: its draws and dispatches are dropped, it has no host pipeline (the first drop, said once a pipeline)"
     );
 }
 
@@ -3748,6 +3807,51 @@ fn the_lens_prepass_is_left_out_on_amd_only_unless_kept() {
     assert!(!lens_prepass_left_out(true, Some(" off ")));
     assert!(!lens_prepass_left_out(false, None));
     assert!(!lens_prepass_left_out(false, Some("1")));
+}
+
+#[test]
+fn an_unmade_pipeline_is_said_with_its_first_reason() {
+    let untranslated = ["pixel 3f1c61d954b46f31".to_owned()];
+    let lens = Some("the lamp lens prepass on AMD (CLANCY_AMD_SKIP_LENS_PREPASS=0 keeps it)");
+    assert_eq!(
+        unmade_reason(true, lens, &untranslated),
+        "the driver's compiler crashed on it before (warm-bad.txt)"
+    );
+    assert_eq!(
+        unmade_reason(false, lens, &untranslated),
+        "left out: the lamp lens prepass on AMD (CLANCY_AMD_SKIP_LENS_PREPASS=0 keeps it)"
+    );
+    let two = ["mesh c7ede3ef60c9fa72".to_owned(), "pixel 3f1c61d954b46f31".to_owned()];
+    assert_eq!(
+        unmade_reason(false, None, &two),
+        "does not translate: mesh c7ede3ef60c9fa72 + pixel 3f1c61d954b46f31"
+    );
+    assert_eq!(unmade_reason(false, None, &[]), "the host refused it, or its making panicked");
+}
+
+#[test]
+fn an_unmade_pipeline_is_said_once_a_key() {
+    let said = Mutex::new(BTreeSet::new());
+    assert!(first_of_key(&said, "919459c43c2153de14fcc8cbe937c454"));
+    assert!(!first_of_key(&said, "919459c43c2153de14fcc8cbe937c454"), "a second object of the same pipeline");
+    assert!(first_of_key(&said, "285d4058e632adb4e682dba0ad82ab97"));
+    assert_eq!(said.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn an_unmade_pipeline_is_looked_at_once_an_object() {
+    let p = Pending::with_key(Vec::new(), None, "said-unmade-test".to_owned());
+    // Still being made: nothing said, and a later drop looks again.
+    said_unmade(&p);
+    assert!(!p.unmade_said.load(Ordering::Relaxed));
+    let _ = p.made.set(None);
+    said_unmade(&p);
+    assert!(p.unmade_said.load(Ordering::Relaxed));
+    // Said: its key is taken, another object of it says nothing.
+    let q = Pending::with_key(Vec::new(), None, "said-unmade-test".to_owned());
+    let _ = q.made.set(None);
+    said_unmade(&q);
+    assert!(q.unmade_said.load(Ordering::Relaxed));
 }
 
 fn amd_lens_left_out(shaders: &[Arc<Shader>]) -> bool {
