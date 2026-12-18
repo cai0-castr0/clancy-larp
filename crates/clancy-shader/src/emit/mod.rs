@@ -987,7 +987,8 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    // A program `CLANCY_AMD_KILLS_GO_ON` names on an AMD host: every lane goes on past the
+    // A program `CLANCY_AMD_KILLS_GO_ON` names on an AMD host, or one of its defaults
+    // ([`by_hash::DEFAULT_KILLS_GO_ON`]): every lane goes on past the
     // kills ([`lower::with_kills_going_on`]); as with the first form, one that does not
     // translate so has its killed lanes leave at the kill.
     if kills_go_on_asked(c) && !structure::live_quad_sources(p).is_empty() {
@@ -1008,7 +1009,8 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     }
 }
 
-/// Whether `CLANCY_AMD_KILLS_GO_ON` names the program of `c` on this host: [`translate`] has
+/// Whether `CLANCY_AMD_KILLS_GO_ON` names the program of `c` on this host, or gives it the form
+/// by default ([`by_hash::DEFAULT_KILLS_GO_ON`]): [`translate`] has
 /// every lane of its pixel program go on past the kills (for tools that emit programs
 /// themselves, with [`with_kills_going_on`]).
 pub fn kills_go_on_asked(c: &Container) -> bool {
