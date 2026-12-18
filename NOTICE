@@ -571,6 +571,15 @@ code came from:
   own picture shown in place of the generated ones, behind
   CLANCY_FG_RESET_KEPT (crates/clancy-gpu/src/dlssfg.rs present,
   kept_at_reset).
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  1.10: from commit 5584e09db by Logan1h, the radar at the screen edge of a
+  native ultrawide output given the share of the interface's 16:9 stage a
+  16:9 part of the output takes, so it keeps its shape instead of being
+  stretched across the output (crates/clancy-gpu/src/hud_layout.rs
+  viewport_rect); from commit 3297eaff0 by Logan1h, the radar group of the
+  HUD layout closed at the health heart's round badge, so the badge and the
+  heart stay with the health bar (crates/clancy-gpu/src/draw.rs hud_viewport,
+  next_hud_radar_group, health_badge_colour).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

@@ -7476,8 +7476,9 @@ impl State {
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
         // A stencil quad begins the radar background group. Identify its
         // geometry as well as its shader, since menus use the same shader.
-        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
-            self.hud_radar_group = (|| {
+        let stencil_quad = pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f");
+        let stencil_radar = stencil_quad
+            && (|| {
                 let Root::Table(table) = self.roots_ref(false).first()? else { return None };
                 let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
                 let mut bytes = [0u8; 16];
@@ -7485,8 +7486,7 @@ impl State {
                 let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
                 let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
                 Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
-            })().is_some_and(|matched| matched) as u8;
-        }
+            })().unwrap_or(false);
         let minimap = (|| {
             if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
                 || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
@@ -7501,13 +7501,25 @@ impl State {
             // The isolated radar surface observed in the retail Series X capture.
             Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
         })().unwrap_or(false);
-        let radar_group = self.hud_radar_group != 0;
-        if minimap {
-            // The adjacent clock and mouse glyph are submitted after the
-            // radar texture, until the next stencil group starts.
-            self.hud_radar_group = 2;
-        }
-        crate::hud_layout::viewport(*viewport, minimap || radar_group)
+        // The round badge behind the health heart, submitted after the radar
+        // and its clock: its shader with the badge's constants.
+        let health_badge = (|| {
+            if !pipeline.stages.iter().any(|s| s.shader.hash == "d166c341988178de") {
+                return None;
+            }
+            let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+            let View::Constant(address, 1536) = crate::descriptor::view(*table)? else { return None };
+            let mut bytes = [0u8; 32];
+            if !crate::host::read_into(address as *const u8, &mut bytes) { return None; }
+            let f = |i: usize| {
+                f32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]])
+            };
+            Some(health_badge_colour([f(0), f(1), f(2)], [f(4), f(5), f(6)]))
+        })().unwrap_or(false);
+        let (group, in_radar) =
+            next_hud_radar_group(self.hud_radar_group, stencil_quad, stencil_radar, minimap, health_badge);
+        self.hud_radar_group = group;
+        crate::hud_layout::viewport(*viewport, in_radar)
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
@@ -9203,6 +9215,106 @@ fn map_hud_scissors_into(
         top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
         bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
     }));
+}
+
+/// The health heart's round badge by its constants: a colour below -0.5 in
+/// each channel and a multiplier of 1 on each.
+fn health_badge_colour(colour: [f32; 3], multiplier: [f32; 3]) -> bool {
+    colour.iter().all(|&c| c < -0.5) && multiplier.iter().all(|&m| (m - 1.0).abs() < 0.01)
+}
+
+/// The radar group after a HUD draw (0 outside it), and whether the draw is
+/// laid out with the radar. A stencil quad starts a group, the radar's when
+/// its constants are the radar's; the radar's texture keeps the group open
+/// for the clock and mouse glyph drawn after it. The health heart's badge
+/// closes it: the badge and the heart after it belong with the health bar
+/// in the centred interface, not with the radar at the edge or its scale.
+fn next_hud_radar_group(
+    current: u8,
+    stencil_quad: bool,
+    stencil_radar: bool,
+    minimap: bool,
+    health_badge: bool,
+) -> (u8, bool) {
+    if stencil_quad {
+        let group = u8::from(stencil_radar);
+        return (group, group != 0);
+    }
+    if minimap {
+        return (2, true);
+    }
+    if health_badge {
+        return (0, false);
+    }
+    (current, current != 0)
+}
+
+#[cfg(test)]
+mod hud_radar_group_tests {
+    use super::{health_badge_colour, next_hud_radar_group};
+
+    /// Without a health badge the group goes as it went before.
+    #[test]
+    fn without_the_badge_the_group_is_kept_as_before() {
+        let before = |current: u8, stencil_quad: bool, stencil_radar: bool, minimap: bool| {
+            let mut group = current;
+            if stencil_quad {
+                group = u8::from(stencil_radar);
+            }
+            let in_radar = minimap || group != 0;
+            if minimap {
+                group = 2;
+            }
+            (group, in_radar)
+        };
+        for current in 0..=2u8 {
+            for bits in 0..8u8 {
+                let (quad, radar, minimap) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                // The stencil quad and the radar's texture are different shaders.
+                if quad && minimap {
+                    continue;
+                }
+                assert_eq!(
+                    next_hud_radar_group(current, quad, radar, minimap, false),
+                    before(current, quad, radar, minimap),
+                    "group {current}, quad {quad}, radar {radar}, minimap {minimap}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_health_badge_and_heart_leave_the_radar_group() {
+        let group = std::cell::Cell::new(0u8);
+        let draw = |quad, radar, minimap, badge| {
+            let (next, in_radar) = next_hud_radar_group(group.get(), quad, radar, minimap, badge);
+            group.set(next);
+            in_radar
+        };
+        // The radar's stencil quad, its fill and blips, its texture, its clock.
+        assert!(draw(true, true, false, false));
+        assert!(draw(false, false, false, false));
+        assert!(draw(false, false, false, false));
+        assert!(draw(false, false, true, false));
+        assert!(draw(false, false, false, false));
+        // The health badge, the heart after it and the health bar's stencil quad.
+        assert!(!draw(false, false, false, true));
+        assert!(!draw(false, false, false, false));
+        assert!(!draw(true, false, false, false));
+        assert_eq!(group.get(), 0);
+        // The next frame's radar is the radar again.
+        assert!(draw(true, true, false, false));
+    }
+
+    #[test]
+    fn the_badge_is_known_by_its_colour_and_multiplier() {
+        assert!(health_badge_colour([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]));
+        assert!(health_badge_colour([-0.6, -2.0, -1.0], [1.005, 0.995, 1.0]));
+        assert!(!health_badge_colour([-1.0, -1.0, 0.0], [1.0, 1.0, 1.0]));
+        assert!(!health_badge_colour([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]));
+        assert!(!health_badge_colour([-1.0, -1.0, -1.0], [1.0, 0.5, 1.0]));
+        assert!(!health_badge_colour([f32::NAN, -1.0, -1.0], [1.0, 1.0, 1.0]));
+    }
 }
 
 #[cfg(test)]
