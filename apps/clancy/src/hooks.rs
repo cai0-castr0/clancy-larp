@@ -1458,6 +1458,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(windows)]
     clancy_hle::antilag::tick_start();
     clancy_hle::reflex::tick_begin();
+    clancy_hle::dlss::title_ticks();
     let warp_active = clancy_hle::latewarp::active();
     let pre = if warp_active { capture_sim_viewport_pre() } else { None };
     let result = original(state);
@@ -1512,6 +1513,9 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     clancy_hle::dlss::render_thread_hooked();
+                }
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    clancy_hle::dlss::tick_hooked();
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
@@ -2219,6 +2223,7 @@ pub fn frame_reset_for_hud(base: usize, mode: &clancy_game::hooks::UpscalerMode)
         Ok(()) => {
             clancy_hle::dlss::reset_hooked(base + mode.reset_request);
             watch_reset(base, &mode.reset_watch);
+            guard_pass_states(base, &mode.pass_states);
             true
         }
         Err(e) => {
@@ -2333,6 +2338,7 @@ pub fn upscaler_mode(base: usize, mode: &clancy_game::hooks::UpscalerMode) -> bo
                 Ok(()) => {
                     clancy_hle::dlss::reset_hooked(base + mode.reset_request);
                     watch_reset(base, &mode.reset_watch);
+                    guard_pass_states(base, &mode.pass_states);
                     tracing::debug!(
                         "hook: frame_reset_cb_output_render_size at title+{:#x} (CLANCY_UPSCALER): the settings' \
                          upscaler and render size taken at the title's frame reset",
@@ -3459,4 +3465,47 @@ fn watch_reset(base: usize, w: &clancy_game::hooks::ResetWatch) {
         target_made: base + w.target_made,
         effect: base + w.effect,
     });
+}
+
+/// The frame reset's pass callback as it was (`clancy_game::hooks::UpscalerMode::pass_states`).
+static PASS_STATES: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the frame reset's pass callback (`+0x577d3c0`): the function,
+/// unless the render target or the effect it reads through is null
+/// (`clancy_gpu::dlss::pass_states_may_remake`), when it is not run.
+extern "system" fn pass_states_remaking() {
+    if !clancy_hle::dlss::pass_states_may_remake() {
+        return;
+    }
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, which takes nothing and whose result no caller
+    // uses.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(PASS_STATES.load(Ordering::Acquire)) };
+    original()
+}
+
+/// Guards the frame reset's pass callback in the image at `base`
+/// ([`pass_states_remaking`]), once; without it the upscaler's mode and a
+/// change to or from `off` wait for the next start.
+fn guard_pass_states(base: usize, f: &clancy_game::hooks::Function) {
+    if PASS_STATES.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let entry = pass_states_remaking as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { clancy_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PASS_STATES) } {
+        Ok(()) => {
+            clancy_hle::dlss::pass_states_guarded();
+            tracing::info!(
+                "hook: the frame reset's pass callback at title+{:#x}: not run with its render target or effect null",
+                f.rva
+            );
+        }
+        Err(e) => tracing::warn!(
+            "upscaler: the frame reset's pass callback at title+{:#x} not guarded: {e}; the upscaler mode and a change \
+             to or from off wait for the next start",
+            f.rva
+        ),
+    }
 }

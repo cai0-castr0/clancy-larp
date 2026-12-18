@@ -581,6 +581,7 @@
         "status.upscaler_change_refused": "{0} non è stato creato durante il gioco; l'upscaler precedente resta fino al prossimo avvio.",
         "status.upscaler_missing": "{0} non presente: {1}.",
         "status.waits_frame_reset": "Attende il reset dei frame del gioco.",
+        "status.waits_title_steady": "Attende che il gioco sia in partita, senza schermata di caricamento, per il reset dei frame.",
         "status.xess_choose": "La generazione di fotogrammi Intel XeSS si sceglie nel launcher, prima di aprire il gioco: Quality → Frame generation (scaricala prima nella pagina Game).",
         "status.xess_on": "Intel XeSS {0} {1}x sta generando (scelto nel launcher). Per cambiarlo o spegnerlo, chiudi il gioco e scegli un'altra opzione nel launcher: Quality → Frame generation.",
         "status.xess_waiting": "La generazione di fotogrammi Intel XeSS è attiva (scelta nel launcher), in attesa dei fotogrammi dell'upscaler. Per cambiarla, chiudi il gioco e scegli un'altra opzione nel launcher."
