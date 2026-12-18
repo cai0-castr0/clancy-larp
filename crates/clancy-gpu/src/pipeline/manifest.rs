@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 162] = [
+const RUNTIME_ONLY: [&str; 163] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -331,6 +331,7 @@ const RUNTIME_ONLY: [&str; 162] = [
     "CLANCY_STREAM_AUTO_FIFTHS",
     "CLANCY_SPILL_GUARD",
     "CLANCY_TEXHEAP_KEEP_EMPTY",
+    "CLANCY_TEXHEAP_EMPTY_MIN_MS",
     // Where some render targets' memory comes from (`crate::placedrt`): a
     // texture is made with the same description either way.
     "CLANCY_PLACED_RT",
