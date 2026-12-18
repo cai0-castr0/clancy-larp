@@ -238,9 +238,14 @@ impl Pending {
         // The driver's compiler crashed on this pipeline before: never made,
         // without waking a worker. Ported from RedHex, from eikkapine/jaxe
         // amd 09023980 (clancy #208: amdxc64.dll+0x861b9f).
-        if is_bad_key(&self.key) {
+        if let Some(by_removal) = bad_entry(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (CLANCY_WARM_BAD=0: the list is unread)");
+            if by_removal {
+                left_out_by_removal(&self.key);
+                tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, it was being made when the device was removed in two runs (warm-bad.txt; CLANCY_WARM_BAD=0: the list is unread)");
+            } else {
+                tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (CLANCY_WARM_BAD=0: the list is unread)");
+            }
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3951,9 +3956,18 @@ static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 /// Workers the driver's compiler crashed under and `lost` replaced.
 static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
 
-/// The keys of the pipelines the driver's compiler crashed or hung on.
-/// Loaded on first use; `CLANCY_WARM_BAD=0` leaves the file unread.
-static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// The keys of the pipelines the driver's compiler crashed or hung on, or that were being made
+/// at device removals in two runs. Loaded on first use; `CLANCY_WARM_BAD=0` leaves the file unread.
+static BAD_KEYS: Mutex<Option<BadList>> = Mutex::new(None);
+
+/// The pipelines this run left out for removal entries alone ([`BadList::by_removal`]), for
+/// [`removed_while_making`]: if the device is removed all the same, leaving them out did not
+/// keep it.
+static LEFT_OUT_BY_REMOVAL: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn left_out_by_removal(key: &str) {
+    LEFT_OUT_BY_REMOVAL.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned());
+}
 
 /// Whether `warm-bad.txt` is ignored (`CLANCY_WARM_BAD=0`).
 fn warm_bad_disabled() -> bool {
@@ -4020,17 +4034,50 @@ fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
 
 /// Pipeline keys from `warm-bad.txt` that apply to `fingerprint`.
 ///
-/// Blank lines and `#` comments are ignored. Entries tagged with a
+/// Blank lines and `#` comments are ignored, but for retry lines
+/// ([`parse_bad_list`], [`retry_line`]). Entries tagged with a
 /// fingerprint (`<key> fp=<16-hex-fingerprint> ...`, or
 /// `<16-hex-fingerprint> <32-hex-key> ...`) apply only when their
 /// fingerprint matches `fingerprint`, so a translator update
 /// automatically retries them. Legacy or manually added bare-key lines
 /// (`<key> ...`) continue to apply regardless of fingerprint.
+#[cfg(test)]
 fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
-    let mut keys = HashSet::new();
+    parse_bad_list(text, fingerprint, warm_bad_retry()).keys
+}
+
+/// What `warm-bad.txt` leaves out under one fingerprint ([`parse_bad_list`]).
+#[derive(Debug, Default)]
+struct BadList {
+    /// The keys left out.
+    keys: HashSet<String>,
+    /// Of `keys`, those whose entries under the fingerprint are all of device removals in two
+    /// runs ([`Ended::Removal`]): no crash of the compiler, no fault of the driver, no line
+    /// written by hand. Only these can be tried again ([`retry_line`]).
+    by_removal: HashSet<String>,
+}
+
+/// [`parse_bad_keys`], with each key's kind. With `retry`, a `# retry <key> fp=<fp>` line takes
+/// back the removal entries of `key` above it ([`retry_line`]), the first one for a key only:
+/// a pipeline tried again and left out once more by two later removals stays out under that
+/// fingerprint. Entries of other kinds are never taken back.
+fn parse_bad_list(text: &str, fingerprint: &str, retry: bool) -> BadList {
+    let (_, removal_entry) = Ended::Removal.words();
+    let mut other = HashSet::new();
+    let mut by_removal = HashSet::new();
+    let mut retried = HashSet::new();
     for line in text.lines() {
         let line = line.trim_start();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            if retry
+                && let Some(key) = tagged(line, "# retry ", fingerprint)
+                && retried.insert(key.to_owned())
+            {
+                by_removal.remove(key);
+            }
             continue;
         }
         let mut parts = line.split_whitespace();
@@ -4042,20 +4089,59 @@ fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
                 && is_hex(fp, 16)
             {
                 if fp == fingerprint {
-                    keys.insert(first.to_owned());
+                    let reason = line[first.len()..].trim_start()[second.len()..].trim_start();
+                    if reason.starts_with(removal_entry) {
+                        by_removal.insert(first.to_owned());
+                    } else {
+                        other.insert(first.to_owned());
+                    }
                 }
                 continue;
             }
             if is_hex(first, 16) && is_hex(second, 32) {
                 if first == fingerprint {
-                    keys.insert(second.to_owned());
+                    other.insert(second.to_owned());
                 }
                 continue;
             }
         }
-        keys.insert(first.to_owned());
+        other.insert(first.to_owned());
     }
-    keys
+    let only_removal: HashSet<String> = by_removal.difference(&other).cloned().collect();
+    other.extend(by_removal);
+    BadList { keys: other, by_removal: only_removal }
+}
+
+/// The key of a `<prefix><key> fp=<fingerprint> ...` line, if `line` is one under `fingerprint`.
+fn tagged<'a>(line: &'a str, prefix: &str, fingerprint: &str) -> Option<&'a str> {
+    let mut parts = line.trim_start().strip_prefix(prefix)?.split_whitespace();
+    let key = parts.next()?;
+    (parts.next()?.strip_prefix("fp=")? == fingerprint).then_some(key)
+}
+
+/// Whether `warm-bad.txt`'s pipelines left out after device removals are tried again when a
+/// later removal shows that leaving them out did not keep the device ([`retry_line`];
+/// `CLANCY_WARM_BAD_RETRY=0`: not, and the retry lines already written are not read). Read once.
+fn warm_bad_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_WARM_BAD_RETRY").is_none() || clancy_core::switch::on("CLANCY_WARM_BAD_RETRY");
+        tracing::info!(
+            on,
+            "pipelines: warm-bad.txt's pipelines left out after device removals are tried again once when a removal \
+             comes without them (CLANCY_WARM_BAD_RETRY)"
+        );
+        on
+    })
+}
+
+/// The line that gives `key`'s pipeline, left out after device removals in two runs, another
+/// chance under `fingerprint` (`why`: the removal that came with it left out, in words): its
+/// removal entries and strikes above are read as gone ([`parse_bad_list`], [`has_strike`]), once
+/// per key and fingerprint. A comment line: older builds and readers with
+/// `CLANCY_WARM_BAD_RETRY=0` skip it.
+fn retry_line(key: &str, fingerprint: &str, why: &str) -> String {
+    format!("# retry {key} fp={fingerprint} left out after device removals, and the device was removed with it left out: {why}")
 }
 
 /// A first crash of `key`'s pipeline under `fingerprint` (`once`: what ended it, in words,
@@ -4065,13 +4151,27 @@ fn strike_line(key: &str, fingerprint: &str, once: &str, shaders: &str) -> Strin
     format!("# strike {key} fp={fingerprint} {once}: {shaders}")
 }
 
-/// Whether `listed` holds a strike for `key` under `fingerprint`.
+/// Whether `listed` holds a strike for `key` under `fingerprint`, below the first retry line of
+/// `key` ([`retry_line`]; above it with `CLANCY_WARM_BAD_RETRY=0`).
 fn has_strike(listed: &str, key: &str, fingerprint: &str) -> bool {
-    let tag = format!("fp={fingerprint}");
-    listed.lines().any(|line| {
-        let mut parts = line.trim_start().strip_prefix("# strike ").into_iter().flat_map(str::split_whitespace);
-        parts.next() == Some(key) && parts.next() == Some(tag.as_str())
-    })
+    has_strike_in(listed, key, fingerprint, warm_bad_retry())
+}
+
+fn has_strike_in(listed: &str, key: &str, fingerprint: &str, retry: bool) -> bool {
+    let (mut struck, mut retried) = (false, false);
+    for line in listed.lines() {
+        if tagged(line, "# strike ", fingerprint) == Some(key) {
+            struck = true;
+        } else if retry && !retried && tagged(line, "# retry ", fingerprint) == Some(key) {
+            (struck, retried) = (false, true);
+        }
+    }
+    struck
+}
+
+/// Whether `listed` already gave `key` its one retry under `fingerprint` ([`retry_line`]).
+fn retried_before(listed: &str, key: &str, fingerprint: &str) -> bool {
+    listed.lines().any(|line| tagged(line, "# retry ", fingerprint) == Some(key))
 }
 
 /// What a pipeline was in the middle of when a run was cut short, for [`note_bad_pipeline`].
@@ -4146,7 +4246,9 @@ fn note_bad_pipeline(key: &str, shaders: &str, what: Ended) {
 ///
 /// A strike needs the removal to be possibly the creation's: where the device-removed data shows
 /// the card stopped inside a list of ours, the pipelines in the making take none
-/// ([`Removal::spares_strikes`]).
+/// ([`Removal::spares_strikes`]). And where a removal comes although this run left out pipelines
+/// for removal entries alone, with nothing to tie it to a creation, those get one more chance
+/// ([`retry_left_out`]): leaving them out did not keep the device.
 pub(crate) fn removed_while_making() {
     if warm_bad_disabled() || !guard_on() {
         return;
@@ -4155,8 +4257,13 @@ pub(crate) fn removed_while_making() {
         return;
     }
     let making = super::blobs::creating_pipelines();
-    let removal = Removal { making: making.len(), card_stopped: crate::host::card_stopped_in_a_list() };
-    if let Some(why) = removal.spares_strikes(strike_stopped_list()) {
+    let removal = Removal {
+        making: making.len(),
+        card_stopped: crate::host::card_stopped_in_a_list(),
+        lost_in_creation: super::blobs::lost_in_creation_within(FAULT_BEFORE_REMOVAL_US),
+    };
+    let spared = removal.spares_strikes(strike_stopped_list());
+    if let Some(why) = &spared {
         let keys: Vec<&str> = making.iter().map(|(key, _)| key.as_str()).collect();
         tracing::error!(
             pipelines = making.len(),
@@ -4164,17 +4271,22 @@ pub(crate) fn removed_while_making() {
             "pipelines: the device was removed with these inside the driver's creation call, and not struck: {why} \
              (CLANCY_STRIKE_STOPPED_LIST=1: struck as before)"
         );
-        return;
+    } else {
+        for (key, what) in &making {
+            note_bad_pipeline(key, what, Ended::Removal);
+        }
+        if !making.is_empty() {
+            tracing::error!(
+                pipelines = making.len(),
+                "pipelines: the device was removed with these inside the driver's creation call, noted in {WARM_BAD_FILE} \
+                 (one that is in it in two runs is left out from the next run on)"
+            );
+        }
     }
-    for (key, what) in &making {
-        note_bad_pipeline(key, what, Ended::Removal);
-    }
-    if !making.is_empty() {
-        tracing::error!(
-            pipelines = making.len(),
-            "pipelines: the device was removed with these inside the driver's creation call, noted in {WARM_BAD_FILE} \
-             (one that is in it in two runs is left out from the next run on)"
-        );
+    if warm_bad_retry()
+        && let Some(why) = removal.came_anyway()
+    {
+        retry_left_out(&why);
     }
 }
 
@@ -4184,6 +4296,9 @@ struct Removal {
     making: usize,
     /// The list the card stopped inside, by the breadcrumbs ([`crate::host::card_stopped_in_a_list`]).
     card_stopped: Option<String>,
+    /// Whether a creation came back failed for the lost device just before
+    /// ([`super::blobs::lost_in_creation_within`]): it was in the driver when the device went.
+    lost_in_creation: bool,
 }
 
 impl Removal {
@@ -4198,6 +4313,18 @@ impl Removal {
             "the card stopped inside a list of ours ({at}, by the device-removed data), and a pipeline in the \
              making is in no list the card runs"
         ))
+    }
+
+    /// Why this removal says nothing against the pipelines left out of this run for removals
+    /// alone, if it says nothing: it came with them left out, and the card stopped inside a list,
+    /// or no title pipeline was in the driver (none in a creation call, none come back failed for
+    /// the lost device). #1400 (Arc B580): three pipelines left out after removals in earlier runs,
+    /// and the device removed with no creation running.
+    fn came_anyway(&self) -> Option<String> {
+        if let Some(at) = &self.card_stopped {
+            return Some(format!("the card stopped inside a list of ours ({at})"));
+        }
+        (self.making == 0 && !self.lost_in_creation).then(|| "no pipeline was being made".to_owned())
     }
 }
 
@@ -4214,6 +4341,38 @@ fn strike_stopped_list() -> bool {
         );
         on
     })
+}
+
+/// The device was removed although this run left out pipelines for removal entries alone, and
+/// nothing ties the removal to the pipelines in the making (`why`, [`Removal::came_anyway`]):
+/// each gets its one retry under the fingerprint ([`retry_line`]), and is made again from the
+/// next run on. One retried before stays out.
+fn retry_left_out(why: &str) {
+    let left_out: Vec<String> = std::mem::take(&mut *LEFT_OUT_BY_REMOVAL.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .collect();
+    if left_out.is_empty() {
+        return;
+    }
+    let Some(dir) = super::blobs::dir() else {
+        return;
+    };
+    let path = dir.join(WARM_BAD_FILE);
+    let listed = std::fs::read_to_string(&path).unwrap_or_default();
+    let fingerprint = warm_fingerprint();
+    let (again, kept): (Vec<&String>, Vec<&String>) =
+        left_out.iter().partition(|key| !retried_before(&listed, key, &fingerprint));
+    for key in &again {
+        if let Err(e) = append_line(&path, &retry_line(key, &fingerprint, why)) {
+            tracing::warn!(error = %e, path = %path.display(), "pipelines: the retry could not be noted for later runs");
+        }
+    }
+    tracing::error!(
+        retried = ?again,
+        kept_out = ?kept,
+        "pipelines: the device was removed with these left out for earlier removals ({why}): those retried are \
+         made again from the next run on, those retried once before stay out (CLANCY_WARM_BAD_RETRY=0: none retried)"
+    );
 }
 
 /// How long before a removal is found a creation call the driver faulted in may have ended and
@@ -4299,8 +4458,12 @@ fn a_line_cut_off_before_its_end_keeps_the_next_entry_on_its_own() {
 }
 
 fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
-    let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    let keys = keys.get_or_insert_with(|| {
+    bad_list(|list| f(&mut list.keys))
+}
+
+fn bad_list<R>(f: impl FnOnce(&mut BadList) -> R) -> R {
+    let mut list = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let list = list.get_or_insert_with(|| {
         if warm_bad_disabled() {
             return Default::default();
         }
@@ -4310,9 +4473,15 @@ fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
         if listed.is_empty() {
             return Default::default();
         }
-        parse_bad_keys(&listed, &warm_fingerprint())
+        parse_bad_list(&listed, &warm_fingerprint(), warm_bad_retry())
     });
-    f(keys)
+    f(list)
+}
+
+/// Whether `key`'s pipeline is left out by `warm-bad.txt`, and then whether for removal entries
+/// alone ([`BadList::by_removal`]).
+fn bad_entry(key: &str) -> Option<bool> {
+    bad_list(|list| list.keys.contains(key).then(|| list.by_removal.contains(key)))
 }
 
 fn is_bad_key(key: &str) -> bool {
@@ -5646,17 +5815,100 @@ mod tests {
     /// or every list ran to its end, as in #1292 and #1341), the strike stays.
     #[test]
     fn a_card_stopped_inside_a_list_strikes_none_of_the_pipelines_in_the_making() {
-        let b570 = Removal { making: 3, card_stopped: Some("command 124 of 179 (op 6)".to_owned()) };
+        let b570 = Removal { making: 3, card_stopped: Some("command 124 of 179 (op 6)".to_owned()), lost_in_creation: true };
         let why = b570.spares_strikes(false).expect("spared");
         assert!(why.contains("command 124 of 179 (op 6)"), "{why}");
         // CLANCY_STRIKE_STOPPED_LIST=1: struck as before.
         assert_eq!(b570.spares_strikes(true), None);
         // No breadcrumbs to say where the card was: struck as before.
-        let blind = Removal { making: 3, card_stopped: None };
+        let blind = Removal { making: 3, card_stopped: None, lost_in_creation: false };
         assert_eq!(blind.spares_strikes(false), None);
         // Nothing in the making: nothing to spare.
-        let none = Removal { making: 0, card_stopped: Some("command 124 of 179 (op 6)".to_owned()) };
+        let none = Removal { making: 0, card_stopped: Some("command 124 of 179 (op 6)".to_owned()), lost_in_creation: false };
         assert_eq!(none.spares_strikes(false), None);
+    }
+
+    /// When a removal says nothing against the pipelines left out for earlier removals.
+    #[test]
+    fn a_removal_with_nothing_in_the_driver_or_a_card_stopped_in_a_list_came_anyway() {
+        // #1400 (Arc B580): "pipelines: no creation running", three left out.
+        let b580 = Removal { making: 0, card_stopped: None, lost_in_creation: false };
+        assert_eq!(b580.came_anyway().as_deref(), Some("no pipeline was being made"));
+        // A creation came back failed for the lost device: it was in the driver as the device went.
+        let found_by_creation = Removal { making: 0, card_stopped: None, lost_in_creation: true };
+        assert_eq!(found_by_creation.came_anyway(), None);
+        // Pipelines in the making, no breadcrumbs: they may be the cause.
+        let making = Removal { making: 2, card_stopped: None, lost_in_creation: false };
+        assert_eq!(making.came_anyway(), None);
+        // The card stopped inside a list: whatever was in the making.
+        let stopped = Removal { making: 2, card_stopped: Some("command 124 of 179 (op 6)".to_owned()), lost_in_creation: true };
+        assert!(stopped.came_anyway().is_some_and(|w| w.contains("command 124 of 179")));
+    }
+
+    /// #1400: a pipeline left out after removals in two runs is tried again once the device is
+    /// removed with it left out; struck in two later runs, it is out again, and a second retry
+    /// line does not take it back. Entries of the compiler, of a driver fault and bare keys are
+    /// never taken back.
+    #[test]
+    fn a_pipeline_left_out_for_removals_alone_gets_one_retry() {
+        let key = "553d9728ed48e498a39311cdf0f6efac";
+        let fp = "8899aabbccddeeff";
+        let shaders = "[mesh da22b2adfd4f76d3, pixel d4f7cbbbf181e452]";
+        let mut file = String::new();
+        for _ in 0..2 {
+            let line = bad_line(&file, key, fp, shaders, Ended::Removal);
+            file.push_str(&format!("{line}\n"));
+        }
+        let list = parse_bad_list(&file, fp, true);
+        assert_eq!(list.keys, HashSet::from([key.to_owned()]));
+        assert_eq!(list.by_removal, HashSet::from([key.to_owned()]));
+        assert!(!retried_before(&file, key, fp));
+
+        // The removal with it left out: retried, made again, its strikes forgotten.
+        file.push_str(&format!("{}\n", retry_line(key, fp, "no pipeline was being made")));
+        assert!(retried_before(&file, key, fp));
+        assert!(parse_bad_list(&file, fp, true).keys.is_empty());
+        assert!(!has_strike_in(&file, key, fp, true));
+        // CLANCY_WARM_BAD_RETRY=0: the retry line is not read.
+        assert_eq!(parse_bad_list(&file, fp, false).keys, HashSet::from([key.to_owned()]));
+        assert!(has_strike_in(&file, key, fp, false));
+        // Another fingerprint's retry line takes nothing back.
+        let other_fp = format!("{}{}\n", file.replace(&retry_line(key, fp, "no pipeline was being made"), ""), retry_line(key, "0011223344556677", "x"));
+        assert_eq!(parse_bad_list(&other_fp, fp, true).keys, HashSet::from([key.to_owned()]));
+
+        // In the making at a removal again: a strike first (the old ones are gone), then the entry.
+        let first = bad_line(&file, key, fp, shaders, Ended::Removal);
+        assert!(first.starts_with("# strike "), "{first}");
+        file.push_str(&format!("{first}\n"));
+        let second = bad_line(&file, key, fp, shaders, Ended::Removal);
+        assert!(!second.starts_with('#'), "{second}");
+        file.push_str(&format!("{second}\n"));
+        // A second retry line is not read: it stays out under this fingerprint.
+        file.push_str(&format!("{}\n", retry_line(key, fp, "no pipeline was being made")));
+        assert_eq!(parse_bad_list(&file, fp, true).keys, HashSet::from([key.to_owned()]));
+
+        // Other kinds of entries are not taken back, nor counted as removal ones.
+        let compiler = "0123456789abcdef0123456789abcdef";
+        let faulted = "4bcf1876a1e6ad513b11de8b495e6abc";
+        let both = "10837189576e9c64bb0020eada6c0bd9";
+        let text = [
+            format_bad_entry(compiler, fp, &format!("ended the compiler in two runs: {shaders}")),
+            fault_line(faulted, fp, "igc-default64.dll+0x79341f", shaders),
+            format_bad_entry(both, fp, &format!("was being made when the device was removed, in two runs: {shaders}")),
+            format_bad_entry(both, fp, &format!("ended the compiler in two runs: {shaders}")),
+            "manual-skip-key reason".to_owned(),
+            retry_line(compiler, fp, "x"),
+            retry_line(faulted, fp, "x"),
+            retry_line(both, fp, "x"),
+            retry_line("manual-skip-key", fp, "x"),
+        ]
+        .join("\n");
+        let list = parse_bad_list(&text, fp, true);
+        assert_eq!(
+            list.keys,
+            HashSet::from([compiler.to_owned(), faulted.to_owned(), both.to_owned(), "manual-skip-key".to_owned()])
+        );
+        assert!(list.by_removal.is_empty());
     }
 
     #[test]

@@ -1378,6 +1378,19 @@ pub(crate) fn creation_error(error: windows::core::Error, removed: impl FnOnce()
     }
 }
 
+/// When a title pipeline's creation last came back failed because the device was gone
+/// ([`crate::host::now_us`] plus one; 0: never). Such a call is out of the list of calls by the
+/// time the removal is reported, so "no creation running" then does not say that none was in the
+/// driver when the device went ([`lost_in_creation_within`]).
+static LOST_IN_CREATION: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a title pipeline's creation came back failed for a lost device less than `within_us`
+/// ago.
+pub(crate) fn lost_in_creation_within(within_us: u64) -> bool {
+    let at = LOST_IN_CREATION.load(Relaxed);
+    at != 0 && crate::host::now_us().saturating_sub(at - 1) <= within_us
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses the blob) by
 /// `create(None)`, its blob then queued for the writer. Returned at once in
@@ -1394,7 +1407,13 @@ pub(crate) fn pipeline(
         kind,
         |cached| {
             // SAFETY: a plain query of the live device the creation was made on.
-            create(cached).map_err(|e| creation_error(e, || unsafe { device.GetDeviceRemovedReason() }))
+            create(cached).map_err(|e| {
+                let e = creation_error(e, || unsafe { device.GetDeviceRemovedReason() });
+                if device_lost(e.code()) {
+                    LOST_IN_CREATION.store(crate::host::now_us() + 1, Relaxed);
+                }
+                e
+            })
         },
         cached_blob,
     );
