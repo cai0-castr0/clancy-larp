@@ -608,6 +608,11 @@ impl HostHeap {
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
             }
+            if let Ok(made) = &heap
+                && crate::residency::view_heaps()
+            {
+                crate::residency::set_descriptor_heap(&host.device, made, crate::residency::Priority::Critical);
+            }
             heap
         };
         // A view heap: a null slot, the single slots and the staged views
