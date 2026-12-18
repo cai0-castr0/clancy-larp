@@ -94,6 +94,9 @@ pub enum Target {
     /// The title's depth of field (`clancy_hle::screenfx`): 0 left out, 1 as
     /// the title draws it.
     DepthOfField,
+    /// The title's heat haze (`clancy_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    HeatHaze,
     /// V-Sync (`clancy_gpu::host::set_vsync`): 0 frames go to the screen when made
     /// (tearing allowed where the system has it), 1 each waits for the screen's refresh.
     VSync,
@@ -145,7 +148,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::WeatherFix => Some("off"),
             Target::Vignette => Some("off"),
-            Target::FilmGrain | Target::LensFlares | Target::DepthOfField => Some("on"),
+            Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::VSync => Some("off"),
             Target::Fov(_) => Some("the title's own"),
             Target::Crowd | Target::Traffic => Some("100%"),
@@ -182,6 +185,7 @@ impl Target {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::DepthOfField
+            | Target::HeatHaze
             | Target::VSync
             | Target::Fov(_)
             | Target::Crowd
@@ -786,6 +790,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Experimental: the shimmer of hot air over roads and in the distance on hot days. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -1015,6 +1029,7 @@ mod picture_effect_tests {
             ("film_grain", Target::FilmGrain),
             ("lens_flares", Target::LensFlares),
             ("depth_of_field", Target::DepthOfField),
+            ("heat_haze", Target::HeatHaze),
         ] {
             let s = option(key);
             assert_eq!(s.target, target);
