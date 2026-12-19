@@ -147,6 +147,16 @@ pub enum Generator {
 impl Generator {
     const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
 
+    /// The size its context is made for: MVFG scatters one key per motion
+    /// texel, so it takes the motion grid (with `grid`,
+    /// [`mvfg_motion_grid`]); the vendors' contexts take the depth grid.
+    fn input_size(self, render: [u32; 2], vectors_size: [u32; 2], grid: bool) -> [u32; 2] {
+        match self {
+            Generator::Mvfg if grid => vectors_size,
+            Generator::Dlss | Generator::Fsr | Generator::Mvfg | Generator::Ditto => render,
+        }
+    }
+
     fn index(self) -> usize {
         self as usize
     }
@@ -933,6 +943,15 @@ struct InputCopies {
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
+}
+
+/// The part of the depth (`render`) and of the motion vectors (`vectors`)
+/// in use is not empty and inside our copies of them, made for `made_for`.
+fn input_sizes_fit(render: [u32; 2], vectors: [u32; 2], made_for: [(u64, u32, i32); 2]) -> bool {
+    [render, vectors]
+        .into_iter()
+        .zip(made_for)
+        .all(|(size, (width, height, _))| !size.contains(&0) && u64::from(size[0]) <= width && size[1] <= height)
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -2092,7 +2111,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
         match &of {
             Of::Ngx(_) => 0,
             Of::Fsr(context) => context.memory,
-            Of::Mvfg(context) => context.memory,
+            Of::Mvfg(context) => context.memory(),
         },
     );
     match &of {
@@ -2116,13 +2135,9 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 made.generator.name()
             );
         }
-        Of::Mvfg(context) => tracing::info!(
-            picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-            render = format_args!("{}x{}", render[0], render[1]),
-            card_memory_mb = context.memory / (1 << 20),
-            generated_each = generated_each(),
-            "MVFG frame generation: context made"
-        ),
+        // MVFG may make its depth at the motion grid at its first
+        // generation: its memory is said after the list is recorded.
+        Of::Mvfg(_) => {}
     }
     Some(Feature { of, made_for: made })
 }
@@ -2684,6 +2699,9 @@ pub(crate) fn present(
         return aside(p, &HELD_AT_START);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    if generator == Generator::Mvfg && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return aside(p, &NO_INPUTS);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2716,10 +2734,11 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
+    let grid = mvfg_motion_grid();
     let wanted = Made {
         generator,
         picture,
-        render: inputs.render,
+        render: generator.input_size(inputs.render, inputs.vectors_size, grid),
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
@@ -2749,6 +2768,8 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // Our copies of the frame before that MVFG made again this frame.
+    let mut replaced_history = None;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2869,13 +2890,20 @@ pub(crate) fn present(
                             outputs: &pictures.generated,
                             size,
                             format,
-                            render: inputs.vectors_size,
+                            // The motion grid and the part of the depth in
+                            // use; the depth is taken to the grid where they
+                            // differ. Without `grid`, both the vectors' size.
+                            render: if grid { feature.made_for.render } else { inputs.vectors_size },
+                            depth_size: if grid { inputs.render } else { inputs.vectors_size },
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        match context.generate(list, &frame) {
+                            Ok(old) => replaced_history = old,
+                            Err(why) => failure = Some(why),
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2897,8 +2925,22 @@ pub(crate) fn present(
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // Lists before this one can still name MVFG's copies it made again.
+    if let Some(old) = replaced_history {
+        p.retire(Box::new(old));
+    }
     match made {
         Some(Some(new)) => {
+            if let Of::Mvfg(context) = &new.of {
+                let [w, h] = new.made_for.render;
+                tracing::info!(
+                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                    render = format_args!("{w}x{h}"),
+                    card_memory_mb = context.memory() / (1 << 20),
+                    generated_each = generated_each(),
+                    "MVFG frame generation: context made"
+                );
+            }
             if let Some(old) = p.feature.replace(new) {
                 p.retire(Box::new(old));
             }
@@ -3007,6 +3049,51 @@ pub(crate) fn before_resize() -> bool {
 /// (`proxied`), which the layer cannot choose.
 fn kept_at_reset(reset: bool, proxied: bool, on: bool) -> bool {
     reset && on && !proxied
+}
+
+/// `CLANCY_MVFG_MOTION_GRID` (on unless an off word): MVFG's context is made
+/// for the motion vectors' grid, and the depth is taken to that grid where
+/// the vectors are at the display's size ([`Generator::input_size`]). Off:
+/// sized by the depth, as before. Read once.
+fn mvfg_motion_grid() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = mvfg_motion_grid_for(std::env::var_os("CLANCY_MVFG_MOTION_GRID").as_deref());
+        tracing::info!(on, "MVFG frame generation: sized by the motion vectors' grid (CLANCY_MVFG_MOTION_GRID)");
+        on
+    })
+}
+
+/// [`mvfg_motion_grid`] for the variable's value `value`.
+fn mvfg_motion_grid_for(value: Option<&std::ffi::OsStr>) -> bool {
+    const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+    !matches!(
+        clancy_core::switch::word_in("CLANCY_MVFG_MOTION_GRID", value, &WORDS),
+        Some(w) if WORDS[..4].contains(&w)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn mvfg_context_matches_the_motion_grid_for_both_vector_resolutions() {
+    use std::ffi::OsStr;
+    let render = [1280, 720];
+    let display = [1920, 1080];
+    assert_eq!(Generator::Mvfg.input_size(render, render, true), render);
+    assert_eq!(Generator::Mvfg.input_size(render, display, true), display);
+    assert_eq!(Generator::Mvfg.input_size(render, display, false), render);
+    for generator in [Generator::Dlss, Generator::Fsr, Generator::Ditto] {
+        assert_eq!(generator.input_size(render, display, true), render);
+    }
+    let copies = [(1280, 720, 0), (1920, 1080, 0)];
+    assert!(input_sizes_fit(render, display, copies));
+    assert!(!input_sizes_fit(display, display, copies));
+    assert!(!input_sizes_fit(render, [1920, 1081], copies));
+    assert!(!input_sizes_fit(render, [0, 1080], copies));
+    assert!(mvfg_motion_grid_for(None));
+    assert!(mvfg_motion_grid_for(Some(OsStr::new("1"))));
+    assert!(!mvfg_motion_grid_for(Some(OsStr::new("0"))));
+    assert!(!mvfg_motion_grid_for(Some(OsStr::new("OFF"))));
 }
 
 /// `CLANCY_FG_RESET_KEPT` (on unless `0`): the layer's own frame generation
@@ -3541,10 +3628,8 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     if !enabled {
         return None;
     }
-    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            return None;
-        }
+    if !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return None;
     }
     if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
         return None;
