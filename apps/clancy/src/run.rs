@@ -1066,8 +1066,9 @@ mod prompt_style_tests {
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `clancy_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
-/// does not give is taken from it. Run before the advisor, mods and title.
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+/// does not give is taken from it. Run before the advisor, mods and title; files are written
+/// (the old borderless option moved) only for a run of the title (`execute`).
+pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>, execute: bool) -> (Option<u64>, Option<u64>) {
     let settings = clancy_core::Config::load().ok().and_then(|cfg| {
         let title_dir = exe.parent().unwrap_or(Path::new("."));
         let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -1078,7 +1079,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     // The window's display mode, from the first place that says one (the variable, the old
     // variable, the menu's row, the settings file's old option, read once):
     // `clancy_hle::settings::display_mode_at_start`.
-    if let Some((mode, by_menu)) = clancy_hle::settings::display_mode_at_start(settings.as_deref()).variable() {
+    if let Some((mode, by_menu)) = clancy_hle::settings::display_mode_at_start(settings.as_deref(), execute).variable() {
         // SAFETY: at the start, before any thread of ours reads the environment.
         unsafe { std::env::set_var("CLANCY_DISPLAY_MODE", mode) };
         if by_menu {

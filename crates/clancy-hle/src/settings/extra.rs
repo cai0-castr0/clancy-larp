@@ -482,20 +482,22 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // what goes first (`CLANCY_DISPLAY_MODE`) chooses it then.
         let kept = !fixed(i);
         if kept {
-            menu::set_value(s, o.key, (to != default_of(o)).then_some(value));
+            let explicit = to != default_of(o) || super::display::old_option_left(&s.file);
+            menu::set_value(s, o.key, explicit.then_some(value));
         }
         if value != "windowed" {
             *OVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
         }
         let now = clancy_gpu::set_borderless(value != "windowed");
+        let by = super::display::fixed_by();
         println!(
             "settings       menu: display_mode -> {}{}",
             name(o.values[to].1),
             match (now, kept) {
-                (true, true) => "",
-                (true, false) => " for this run (CLANCY_DISPLAY_MODE chooses the next start's)",
-                (false, true) => " at the next start",
-                (false, false) => " not taken (no window yet, and CLANCY_DISPLAY_MODE chooses the next start's)",
+                (true, true) => String::new(),
+                (true, false) => format!(" for this run ({by} chooses the next start's)"),
+                (false, true) => " at the next start".to_owned(),
+                (false, false) => format!(" not taken (no window yet, and {by} chooses the next start's)"),
             }
         );
         return;
@@ -554,10 +556,13 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     let over = *OVER.lock().unwrap_or_else(|e| e.into_inner());
     let wanted = if borderless { shown_mode(Some(true), kept.as_deref().and_then(super::display::mode_named).unwrap_or("windowed"), over) } else { "windowed" };
     let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
-    if kept.as_deref().and_then(super::display::mode_named).unwrap_or("windowed") == wanted {
+    // A window kept explicitly while the settings file keeps the old option.
+    let explicit = to != 0 || super::display::old_option_left(&s.file);
+    let now_kept = kept.as_deref().and_then(super::display::mode_named);
+    if now_kept == Some(wanted) || (now_kept.is_none() && !explicit) {
         return;
     }
-    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
+    menu::set_value(s, o.key, explicit.then_some(o.values[to].0));
     println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
@@ -908,6 +913,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(after_on.as_deref(), Some("fullscreen"));
         assert_eq!(after_off, None);
+    }
+
+    /// A settings file that kept the old option (it could not be written):
+    /// the row and Alt+Enter keep even a window explicitly, so the old
+    /// option never counts again at the next start.
+    #[test]
+    fn a_window_is_kept_explicitly_while_the_old_option_stays() {
+        let i = STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode");
+        if fixed(i) {
+            return; // CLANCY_DISPLAY_MODE set where the tests run: the option is fixed
+        }
+        let dir = std::env::temp_dir().join(format!("clancy-extra-old-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let state = |text: &str| State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(text),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let _ = std::fs::remove_file(dir.join("menu_style.ini"));
+        let mut s = state("[picture]\nborderless = on\n");
+        alt_enter_switched(&mut s, false);
+        let key_back = menu::value(&s, "display_mode");
+        alt_enter_switched(&mut s, true);
+        set(&mut s, i, 0);
+        let row_back = menu::value(&s, "display_mode");
+        let next = super::super::display::decide(None, None, row_back.as_deref(), Some("on"));
+        // Without the old option, a window is the key taken out, as before.
+        let mut plain = state("[picture]\nhdr = on\n");
+        set(&mut plain, i, 0);
+        let plain_back = menu::value(&plain, "display_mode");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(key_back.as_deref(), Some("windowed"));
+        assert_eq!(row_back.as_deref(), Some("windowed"));
+        assert_eq!(next.mode, "windowed");
+        assert_eq!(plain_back, None);
     }
 
     /// The display-mode row shows what the window is: the start's mode

@@ -812,7 +812,7 @@ fn view(s: &mut State) -> View {
                 notes.push(clancy_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             } else if super::extra::fixed(i) {
                 // The display-mode row: what goes first chooses only the start's mode.
-                notes.push(clancy_core::i18n::format(&format!("look.start.{}.fixed_by", o.key), &[&o.first.unwrap_or("")]));
+                notes.push(clancy_core::i18n::format(&format!("look.start.{}.fixed_by", o.key), &[&super::display::fixed_by()]));
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),

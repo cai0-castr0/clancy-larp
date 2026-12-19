@@ -127,10 +127,11 @@ pub(super) fn decide(
 /// `settings` (none: only the variables count), said in the log. The old
 /// option is taken out of the settings file here, and an `on` that chose
 /// the mode is written to the menu's file as the row's, so from this start
-/// on only the row keeps the mode. Called by `clancy run` before the title
-/// starts, which sets `CLANCY_DISPLAY_MODE` from it
+/// on only the row keeps the mode; nothing is written unless `write` (a run
+/// of the title, `clancy run --execute`). Called by `clancy run` before the
+/// title starts, which sets `CLANCY_DISPLAY_MODE` from it
 /// ([`DisplayAtStart::variable`]).
-pub fn at_start(settings: Option<&Path>) -> DisplayAtStart {
+pub fn at_start(settings: Option<&Path>, write: bool) -> DisplayAtStart {
     let variable = std::env::var("CLANCY_DISPLAY_MODE").ok();
     let old_variable = std::env::var("CLANCY_BORDERLESS").ok();
     let saved = settings.and_then(|p| super::menu_value(p, ROW));
@@ -141,11 +142,41 @@ pub fn at_start(settings: Option<&Path>) -> DisplayAtStart {
     if let Some(v) = old_variable.as_deref().filter(|v| !v.trim().is_empty() && old_switch(v).is_none()) {
         tracing::warn!("display mode: CLANCY_BORDERLESS={v} is neither 1 nor 0, so it is not used");
     }
-    if let (Some(settings), Some(file), Some(old)) = (settings, file.as_mut(), old_option.as_deref()) {
+    if write && let (Some(settings), Some(file), Some(old)) = (settings, file.as_mut(), old_option.as_deref()) {
         move_old_option(settings, file, old, start);
     }
     println!("display mode   at the start: {} (from {})", start.mode, start.said_by());
+    *START.lock().unwrap_or_else(|e| e.into_inner()) = Some(start);
     start
+}
+
+/// The start's mode as [`at_start`] decided it, for the row.
+static START: std::sync::Mutex<Option<DisplayAtStart>> = std::sync::Mutex::new(None);
+
+/// The variable that fixes the start's mode, for the row's note and log:
+/// `CLANCY_BORDERLESS` where it gave the mode (`clancy run` then set
+/// `CLANCY_DISPLAY_MODE` from it), else `CLANCY_DISPLAY_MODE`.
+pub(super) fn fixed_by() -> &'static str {
+    match *START.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(DisplayAtStart { from: DisplayFrom::OldVariable, .. }) => "CLANCY_BORDERLESS",
+        _ => "CLANCY_DISPLAY_MODE",
+    }
+}
+
+/// Whether the settings file (`file`, as the menu read it) still has the old
+/// option: it could not be taken out (a file that cannot be written). The
+/// row then keeps even a window explicitly (`display_mode = windowed`), so
+/// the old option, after the row at the start, never counts again; said in
+/// the log once.
+pub(super) fn old_option_left(file: &super::file::File) -> bool {
+    let left = file.entries().any(|e| e.key == OLD_OPTION);
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if left && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        println!(
+            "display mode   the settings file still has `{OLD_OPTION}` (it could not be written): the row keeps even a window as display_mode = windowed, so that option does not count again"
+        );
+    }
+    left
 }
 
 /// The old option (`old`, its value) taken out of the settings file at
@@ -156,13 +187,13 @@ fn move_old_option(settings: &Path, file: &mut super::file::File, old: &str, sta
         let mut values = super::menu_values(settings);
         values.insert(ROW.to_owned(), start.mode.to_owned());
         let text: String = values.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
-        if let Err(e) = super::save(&super::menu_path(settings), &text) {
+        if let Err(e) = save_or_drop(&super::menu_path(settings), &text) {
             tracing::warn!("display mode: the menu's file not written ({e}), so `{OLD_OPTION} = {old}` stays in {}", settings.display());
             return;
         }
     }
     file.remove(OLD_OPTION, OLD_ABOUT);
-    match super::save(settings, &file.text()) {
+    match save_or_drop(settings, &file.text()) {
         Ok(()) => println!(
             "display mode   `{OLD_OPTION} = {old}` taken out of {}: {}",
             settings.display(),
@@ -174,6 +205,14 @@ fn move_old_option(settings: &Path, file: &mut super::file::File, old: &str, sta
         ),
         Err(e) => tracing::warn!("display mode: {} not written ({e}), so `{OLD_OPTION} = {old}` stays there", settings.display()),
     }
+}
+
+/// [`super::save`], and the new file it wrote taken away again where it could
+/// not be put in place (a file that cannot be replaced), not left beside it.
+fn save_or_drop(path: &Path, text: &str) -> std::io::Result<()> {
+    super::save(path, text).inspect_err(|_| {
+        let _ = std::fs::remove_file(path.with_extension("ini.new"));
+    })
 }
 
 #[cfg(test)]
@@ -264,6 +303,24 @@ mod tests {
         assert!(mine.remove(super::OLD_OPTION, super::OLD_ABOUT));
         assert_eq!(mine.text(), "; mine\nhdr = on\n");
         assert!(!mine.remove(super::OLD_OPTION, super::OLD_ABOUT));
+    }
+
+    /// Without a run of the title (`clancy run` without `--execute`) the
+    /// files are read, not written: the old option stays where it was.
+    #[test]
+    fn nothing_is_written_without_a_run_of_the_title() {
+        let dir = std::env::temp_dir().join(format!("clancy-display-read-only-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let settings = dir.join("settings.ini");
+        let text = "[picture]\nborderless = on\n";
+        std::fs::write(&settings, text).unwrap();
+        let _ = std::fs::remove_file(dir.join("menu_style.ini"));
+        super::at_start(Some(&settings), false);
+        let after = std::fs::read_to_string(&settings).unwrap();
+        let menu = dir.join("menu_style.ini").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, text);
+        assert!(!menu);
     }
 
     /// The whole start in files: an old `on` with no row becomes the row's
