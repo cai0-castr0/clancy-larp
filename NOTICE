@@ -698,6 +698,15 @@ code came from:
   memory, here behind a switch, off unless set (crates/clancy-gpu/src/pieces.rs
   chunk, CLANCY_GEOMETRY_CHUNK_MB; its 8 MiB heaps and its fullest-first
   placement were not taken). The commit keeps the original author line.
+- Darner (https://git.gtahub.st/TrustNo1/Darner), pull request #1151, commit
+  6b94e895 by Davetheshrew-git, GPL-3.0-or-later, in 1.11: the shader
+  translator's lane-condition table with the latest atom at the root, so a
+  block's condition under one more test is a node or two on top of it, the
+  old order kept for a program whose table is too large in the new one, and
+  a branch's known tests taken the earliest first whatever the table's order
+  (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
+  structure_wide, structure_in; emit/threading.rs decided). The commit keeps
+  the original author line.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
