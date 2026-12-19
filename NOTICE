@@ -640,6 +640,7 @@ code came from:
   scaled_depth, SCALE_DEPTH; src/dlssfg.rs Generator::input_size,
   input_sizes_fit). The AMD swap chain part of 7a13e445b was not taken:
   here that context is a feature retired behind the same fence.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
   1.11: from commit 92a9e4083 by Dr.Jumbled (#118, with vanya890), the shader
   cache's new translations written without a flush of the disk each, ended
   with a BLAKE3 checksum their reads check, behind
