@@ -218,6 +218,8 @@ impl Pending {
     fn make(&self) {
         if self.made.get().is_none() {
             self.began_us.store(now_us(), Ordering::Relaxed);
+            // A making again does not show the call of the one before.
+            self.driver.store(0, Ordering::Relaxed);
             super::blobs::last_driver_call();
         }
         self.guarded(|| self.make_unguarded());
@@ -1583,6 +1585,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    // The queue then: the pipelines asked for and not made yet, those being
+    // made among them.
     let (began_us, being_made_then) = (now_us(), waiting());
     let here = claim(p);
     if here {

@@ -33,8 +33,9 @@ pub(crate) fn hitch(gap: u32, before: &[u32], threshold_ms: u32) -> Option<u32> 
     (median * 2 < threshold_ms * 1000).then_some(median)
 }
 
-/// The pipelines' part of a frame: the title's threads' time at pipelines being made in it
-/// (us, summed over threads) and the pipelines created meanwhile, by any thread.
+/// The pipelines' part of a frame: the title's threads' time at pipelines being made, for the
+/// waits that ended in it (a wait is counted whole in the frame it ends in; us, summed over
+/// threads), and the pipelines created meanwhile, by any thread.
 pub(crate) fn pipelines_part(waited_us: u64, made: u64) -> String {
     if waited_us == 0 && made == 0 {
         return "no pipeline waited for or made in it".to_owned();

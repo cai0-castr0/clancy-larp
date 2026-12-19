@@ -23,11 +23,14 @@
 //!   ones included: first touches of fresh memory, write-watch and guard
 //!   faults);
 //! - `aim`: 1 while a pad's left trigger is held past half at the input's
-//!   last poll (the title's aim, the mouse's right button included), else 0
-//!   ([`note_aim`]): which frames of a run are aimed;
+//!   last poll with the player on foot (the title's aim, the mouse's right
+//!   button included), else 0 ([`note_aim`]): which frames of a run are
+//!   aimed. In a vehicle the trigger is the brake, reverse or throttle, and
+//!   is not counted;
 //! - `pipe_wait_ms`: the time the title's threads stood at pipelines being
-//!   made (waiting for one, or making it themselves) since the last line,
-//!   summed over threads (two threads at the same pipeline count twice);
+//!   made (waiting for one, or making it themselves), counted whole in the
+//!   line of the frame each wait ended in, summed over threads (two threads
+//!   at the same pipeline count twice);
 //!   `pipes_made`: host pipelines created since the last line, from their
 //!   blobs or compiled, by any thread. The last columns.
 
@@ -39,7 +42,8 @@ use std::sync::{Mutex, OnceLock};
 static AIM: AtomicBool = AtomicBool::new(false);
 
 /// Called by the input's poll: whether a pad's left trigger (the title's
-/// aim, whatever presses it) is held past half now. The metrics line's `aim`.
+/// aim, whatever presses it) is held past half now with the player on foot.
+/// The metrics line's `aim`.
 pub fn note_aim(held: bool) {
     if AIM.load(Relaxed) != held {
         AIM.store(held, Relaxed);

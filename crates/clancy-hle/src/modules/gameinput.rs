@@ -1162,8 +1162,11 @@ impl State {
             aim |= pad.is_some_and(|p| p.left_trigger > 0.5);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        // The title's aim, for the measuring aid's `aim` column (`CLANCY_METRICS`).
-        clancy_gpu::note_aim(aim);
+        // The title's aim, for the measuring aid's `aim` column (`CLANCY_METRICS`):
+        // on foot only. In a seat the left trigger is the brake or reverse
+        // (the keyboard's move-down key presses it there) and in flight the
+        // throttle. The seat is read only while the trigger is held.
+        clancy_gpu::note_aim(aim && crate::vehicle::seat() == crate::vehicle::Seat::None);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
