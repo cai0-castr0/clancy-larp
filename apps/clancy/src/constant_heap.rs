@@ -3,18 +3,22 @@
 //!
 //! Every shader of a drawable takes its constant buffers from that heap as
 //! the drawable streams in, and the title's allocator has no failure: with
-//! no run of free units left it claims units it does not own and hands out
-//! memory before the heap. So nothing in the title says how near a session
-//! comes to that. Here the bitmap's free units are counted four times a
-//! second: once a minute a line says how many are free now and the fewest
-//! of the minute, and a warning says when the free units fall below a tenth
-//! of the heap and when none are left, once for each fall.
+//! no run of free units as long as a block asked for, it claims units it
+//! does not own and hands out memory before the heap. So nothing in the
+//! title says how near a session comes to that. Here the bitmap's free units
+//! and its longest free run are counted four times a second: once a minute a
+//! line says what they are now and the fewest of the minute, and warnings
+//! say when the free units fall below a tenth of the heap, when none are
+//! left, and when no free run is as long as the largest constant buffer,
+//! each once for each fall.
 //!
 //! Nothing is written to the title and no code of it is changed: the
 //! globals are read from the image, and the bitmap, which lies in the
 //! title's general heap and is let go at its teardown, is copied through the
 //! kernel, which fails without a fault where a page is gone. The count runs
-//! on the copy. `CLANCY_CONSTANT_HEAP_WATCH=0` turns it off.
+//! on the copy, and is used only once the globals read the same after the
+//! copy and at the next count, so a count of memory the teardown let go of
+//! says nothing. `CLANCY_CONSTANT_HEAP_WATCH=0` turns it off.
 
 use std::time::{Duration, Instant};
 
@@ -30,15 +34,27 @@ const LINE_EVERY: Duration = Duration::from_secs(60);
 /// The bytes a unit of the heap stands for.
 const UNIT: u64 = 16;
 
-/// More words than the allocator can index: its unit numbers are signed
-/// 32-bit, so a count above this is not the title's.
-const MOST_WORDS: u32 = 1 << 26;
+/// Far more words than the title's heap has (about 36,900 for 18 MiB): a
+/// count above it (4 MiB of bitmap, a heap of 512 MiB) is not the title's,
+/// and no copy that large is made.
+const MOST_WORDS: u32 = 1 << 20;
 
 /// Below this many thousandths of the heap free, the heap is low; the
-/// warning is given again only once the free units have come back above
-/// [`REARM_PERMILLE`].
+/// warnings of the free units are given again only once they have come
+/// back above [`REARM_PERMILLE`].
 const LOW_PERMILLE: u64 = 100;
 const REARM_PERMILLE: u64 = 150;
+
+/// The largest block a constant buffer needs: 4,096 constants of 16 bytes
+/// (64 KiB), the most a constant buffer view reaches. With no free run that
+/// long, a request of that size finds no room though units are free. The
+/// warning is given again once the longest run is back to twice that.
+const SHORT_RUN: u32 = 4096;
+const REARM_RUN: u32 = 2 * SHORT_RUN;
+
+/// Implausible globals for this many counts in a row (a second) before
+/// they are said: a read torn by the teardown's zeroing lasts one.
+const REFUSED_COUNTS: u32 = 4;
 
 /// What one count of the bitmap found: the free units, and the longest run
 /// of them (the largest block the allocator could still hand out).
@@ -96,9 +112,14 @@ pub(crate) enum Change {
     Low,
     /// No unit is free.
     Empty,
-    /// After a warning, the free units came back above
-    /// [`REARM_PERMILLE`].
+    /// After [`Change::Low`] or [`Change::Empty`], the free units came back
+    /// above [`REARM_PERMILLE`].
     Recovered,
+    /// The longest free run fell below [`SHORT_RUN`].
+    Short,
+    /// After [`Change::Short`], the longest free run came back to
+    /// [`REARM_RUN`].
+    Long,
 }
 
 /// Which warnings may be given: each once a fall, again after the heap
@@ -107,19 +128,24 @@ pub(crate) enum Change {
 pub(crate) struct Alarm {
     low_armed: bool,
     empty_armed: bool,
+    short_armed: bool,
 }
 
 impl Default for Alarm {
     fn default() -> Self {
-        Self { low_armed: true, empty_armed: true }
+        Self { low_armed: true, empty_armed: true, short_armed: true }
     }
 }
 
 impl Alarm {
-    /// The change a count of `free` of `units` makes, if any.
-    pub(crate) fn sample(&mut self, free: u32, units: u32) -> Option<Change> {
-        let permille = |n: u32| u64::from(n) * 1000;
-        let (free_k, units) = (permille(free), u64::from(units));
+    /// The changes a count of `units` makes: of the free units, then of the
+    /// longest run.
+    pub(crate) fn sample(&mut self, tally: Tally, units: u32) -> [Option<Change>; 2] {
+        [self.free(tally.free, units), self.run(tally.longest)]
+    }
+
+    fn free(&mut self, free: u32, units: u32) -> Option<Change> {
+        let (free_k, units) = (u64::from(free) * 1000, u64::from(units));
         if free == 0 && self.empty_armed {
             self.empty_armed = false;
             self.low_armed = false;
@@ -129,12 +155,22 @@ impl Alarm {
             self.low_armed = false;
             return Some(Change::Low);
         }
-        if free_k >= units * LOW_PERMILLE {
-            self.empty_armed = true;
-        }
         if free_k >= units * REARM_PERMILLE && !self.low_armed {
             self.low_armed = true;
+            self.empty_armed = true;
             return Some(Change::Recovered);
+        }
+        None
+    }
+
+    fn run(&mut self, longest: u32) -> Option<Change> {
+        if longest < SHORT_RUN && self.short_armed {
+            self.short_armed = false;
+            return Some(Change::Short);
+        }
+        if longest >= REARM_RUN && !self.short_armed {
+            self.short_armed = true;
+            return Some(Change::Long);
         }
         None
     }
@@ -170,7 +206,22 @@ fn copy(_addr: usize, _out: &mut [u32]) -> bool {
     false
 }
 
+/// The calling thread below normal priority: the watch waits for whatever
+/// else wants the processor.
+#[cfg(windows)]
+fn lower_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+    // SAFETY: the pseudo handle of the calling thread.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) } == 0 {
+        tracing::debug!("constant heap: the watch's priority was not lowered");
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_priority() {}
+
 /// The title's globals for the heap, read as they are now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Globals {
     made: bool,
     heap_bytes: u64,
@@ -196,12 +247,15 @@ unsafe fn read_globals(base: usize, table: &ConstantHeap) -> Globals {
     }
 }
 
-/// Whether the globals describe a bitmap as the heap's start makes it.
+/// Whether the globals describe a bitmap as the heap's start makes it: one
+/// bit for each 16 bytes of the heap at most, in as many words as those
+/// bits need.
 fn plausible(g: &Globals) -> bool {
     g.made
         && g.words_at != 0
         && g.words_at.is_multiple_of(4)
         && g.units != 0
+        && u64::from(g.units) * UNIT <= g.heap_bytes
         && g.words == g.units.div_ceil(32)
         && g.words <= MOST_WORDS
 }
@@ -230,12 +284,45 @@ pub fn watch(blake3_hex: &str, base: usize) {
         );
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("clancy-constant-heap".into())
+    let spawned = std::thread::Builder::new().name("clancy-constant-heap".into()).spawn(move || {
+        lower_priority();
         // SAFETY: the image stays mapped for the process's life.
-        .spawn(move || unsafe { run(base, table) });
+        unsafe { run(base, table) }
+    });
     if let Err(e) = spawned {
         tracing::warn!("constant heap: not watched, its thread did not start: {e}");
+    }
+}
+
+/// Says what a change of the alarm is about.
+fn say(change: Change, t: Tally, units: u32) {
+    match change {
+        Change::Empty => tracing::warn!(
+            "constant heap: no unit is free (of {units} units): the title's allocator, with no room, hands out memory that is not the heap's"
+        ),
+        Change::Low => tracing::warn!(
+            "constant heap: below a tenth free: {} of {units} units ({:.1}%, {} KiB), longest free run {} units",
+            t.free,
+            percent(t.free, units),
+            kib(t.free),
+            t.longest
+        ),
+        Change::Recovered => tracing::info!(
+            "constant heap: free again: {} of {units} units ({:.1}%)",
+            t.free,
+            percent(t.free, units)
+        ),
+        Change::Short => tracing::warn!(
+            "constant heap: no free run of {SHORT_RUN} units ({} KiB) left: the longest is {} units, with {} of {units} free ({:.1}%); a block that long gets memory that is not the heap's",
+            kib(SHORT_RUN),
+            t.longest,
+            t.free,
+            percent(t.free, units)
+        ),
+        Change::Long => tracing::info!(
+            "constant heap: a free run of {} units again (the longest)",
+            t.longest
+        ),
     }
 }
 
@@ -252,25 +339,55 @@ unsafe fn run(base: usize, table: ConstantHeap) {
     let mut lowest: Option<(Tally, u32)> = None;
     let mut samples = 0u32;
     let mut slowest = Duration::ZERO;
+    let mut refused_in_a_row = 0u32;
     let mut refused = false;
+    // The last count, used once the next one finds the same globals.
+    let mut held: Option<(Tally, Globals)> = None;
     loop {
         std::thread::sleep(SAMPLE_EVERY);
         // SAFETY: by the contract.
         let g = unsafe { read_globals(base, &table) };
         if !plausible(&g) {
+            held = None;
             // Not made yet, or let go at the teardown: nothing to say. Made
-            // and not as read: said once.
-            if g.made && g.words_at != 0 && !refused {
-                refused = true;
-                tracing::warn!(
-                    "constant heap: the bitmap's globals are not as read (at {:#x}, {} words, {} units); not counted while they stay so",
-                    g.words_at,
-                    g.words,
-                    g.units
-                );
+            // and not as read for a second: said once, until they read well.
+            if g.made && g.words_at != 0 {
+                refused_in_a_row += 1;
+                if refused_in_a_row >= REFUSED_COUNTS && !refused {
+                    refused = true;
+                    tracing::warn!(
+                        "constant heap: the bitmap's globals are not as read (at {:#x}, {} words, {} units, a heap of {} bytes); not counted while they stay so",
+                        g.words_at,
+                        g.words,
+                        g.units,
+                        g.heap_bytes
+                    );
+                }
+            } else {
+                refused_in_a_row = 0;
             }
             continue;
         }
+        refused_in_a_row = 0;
+        if refused {
+            refused = false;
+            tracing::info!("constant heap: the bitmap's globals read as expected again");
+        }
+        let began = Instant::now();
+        words.resize(g.words as usize, 0);
+        if !copy(g.words_at, &mut words) {
+            held = None;
+            continue;
+        }
+        // SAFETY: by the contract.
+        if unsafe { read_globals(base, &table) } != g {
+            // Made again or let go of while copied.
+            held = None;
+            continue;
+        }
+        let now = tally(&words, g.units);
+        slowest = slowest.max(began.elapsed());
+        samples += 1;
         if said_made != Some((g.words_at, g.units)) {
             said_made = Some((g.words_at, g.units));
             tracing::info!(
@@ -281,51 +398,29 @@ unsafe fn run(base: usize, table: ConstantHeap) {
                 g.words
             );
         }
-        let began = Instant::now();
-        words.resize(g.words as usize, 0);
-        if !copy(g.words_at, &mut words) {
+        // The count before this one, now that this one finds its heap still
+        // there.
+        let Some((t, _)) = held.replace((now, g)).filter(|(_, then)| *then == g) else {
             continue;
+        };
+        if lowest.is_none_or(|(low, _)| t.free < low.free) {
+            lowest = Some((t, g.units));
         }
-        let now = tally(&words, g.units);
-        slowest = slowest.max(began.elapsed());
-        samples += 1;
-        if lowest.is_none_or(|(low, _)| now.free < low.free) {
-            lowest = Some((now, g.units));
-        }
-        match alarm.sample(now.free, g.units) {
-            Some(Change::Empty) => tracing::warn!(
-                "constant heap: no unit is free (of {} units): the title's allocator, with no room, hands out memory that is not the heap's (longest free run {})",
-                g.units,
-                now.longest
-            ),
-            Some(Change::Low) => tracing::warn!(
-                "constant heap: below a tenth free: {} of {} units ({:.1}%, {} KiB), longest free run {} units",
-                now.free,
-                g.units,
-                percent(now.free, g.units),
-                kib(now.free),
-                now.longest
-            ),
-            Some(Change::Recovered) => tracing::info!(
-                "constant heap: free again: {} of {} units ({:.1}%)",
-                now.free,
-                g.units,
-                percent(now.free, g.units)
-            ),
-            None => {}
+        for change in alarm.sample(t, g.units).into_iter().flatten() {
+            say(change, t, g.units);
         }
         if since.elapsed() >= LINE_EVERY {
             since = Instant::now();
             if let Some((low, units)) = lowest.take() {
                 tracing::info!(
                     "constant heap: free {} of {units} units ({:.1}%, {} KiB), the fewest in the last minute {} ({:.1}%, longest run then {}); longest free run now {}; {samples} counts, the slowest {} us",
-                    now.free,
-                    percent(now.free, units),
-                    kib(now.free),
+                    t.free,
+                    percent(t.free, units),
+                    kib(t.free),
                     low.free,
                     percent(low.free, units),
                     low.longest,
-                    now.longest,
+                    t.longest,
                     slowest.as_micros()
                 );
             }
@@ -361,26 +456,54 @@ mod tests {
         assert_eq!(longest_in(0b1011_0111), 3);
     }
 
+    /// The free units' warnings alone (a run long enough throughout).
+    fn free(alarm: &mut Alarm, free: u32) -> Option<Change> {
+        let [change, run] = alarm.sample(Tally { free, longest: REARM_RUN }, 1000);
+        assert_eq!(run, None);
+        change
+    }
+
     #[test]
-    fn each_fall_warns_once_and_a_recovery_rearms() {
+    fn each_fall_warns_once_and_only_a_recovery_rearms() {
         let mut alarm = Alarm::default();
-        let units = 1000;
-        assert_eq!(alarm.sample(500, units), None);
-        assert_eq!(alarm.sample(99, units), Some(Change::Low));
-        assert_eq!(alarm.sample(50, units), None, "still the same fall");
-        assert_eq!(alarm.sample(120, units), None, "between a tenth and the rearm");
-        assert_eq!(alarm.sample(80, units), None);
-        assert_eq!(alarm.sample(0, units), Some(Change::Empty));
-        assert_eq!(alarm.sample(0, units), None);
-        assert_eq!(alarm.sample(1, units), None);
-        assert_eq!(alarm.sample(0, units), None, "not back above a tenth yet");
-        assert_eq!(alarm.sample(150, units), Some(Change::Recovered));
-        assert_eq!(alarm.sample(99, units), Some(Change::Low), "a new fall");
-        assert_eq!(alarm.sample(0, units), Some(Change::Empty));
+        assert_eq!(free(&mut alarm, 500), None);
+        assert_eq!(free(&mut alarm, 99), Some(Change::Low));
+        assert_eq!(free(&mut alarm, 50), None, "still the same fall");
+        assert_eq!(free(&mut alarm, 120), None, "between a tenth and the rearm");
+        assert_eq!(free(&mut alarm, 80), None);
+        assert_eq!(free(&mut alarm, 0), Some(Change::Empty));
+        assert_eq!(free(&mut alarm, 0), None);
+        assert_eq!(free(&mut alarm, 1), None);
+        assert_eq!(free(&mut alarm, 0), None);
+        assert_eq!(free(&mut alarm, 120), None, "above a tenth, not yet back");
+        assert_eq!(free(&mut alarm, 0), None, "the same fall: no second warning");
+        assert_eq!(free(&mut alarm, 150), Some(Change::Recovered));
+        assert_eq!(free(&mut alarm, 99), Some(Change::Low), "a new fall");
+        assert_eq!(free(&mut alarm, 0), Some(Change::Empty));
         // Straight to none: one warning, the empty one.
         let mut alarm = Alarm::default();
-        assert_eq!(alarm.sample(0, units), Some(Change::Empty));
-        assert_eq!(alarm.sample(10, units), None);
+        assert_eq!(free(&mut alarm, 0), Some(Change::Empty));
+        assert_eq!(free(&mut alarm, 120), None);
+        assert_eq!(free(&mut alarm, 0), None);
+        assert_eq!(free(&mut alarm, 150), Some(Change::Recovered));
+        assert_eq!(free(&mut alarm, 0), Some(Change::Empty));
+    }
+
+    #[test]
+    fn a_short_longest_run_warns_once_a_fall_with_units_still_free() {
+        let mut alarm = Alarm::default();
+        let units = 1_000_000;
+        let at = |alarm: &mut Alarm, longest| alarm.sample(Tally { free: 500_000, longest }, units);
+        assert_eq!(at(&mut alarm, SHORT_RUN), [None, None]);
+        assert_eq!(at(&mut alarm, SHORT_RUN - 1), [None, Some(Change::Short)], "half the heap free");
+        assert_eq!(at(&mut alarm, 10), [None, None]);
+        assert_eq!(at(&mut alarm, REARM_RUN - 1), [None, None]);
+        assert_eq!(at(&mut alarm, SHORT_RUN - 1), [None, None], "the same fall");
+        assert_eq!(at(&mut alarm, REARM_RUN), [None, Some(Change::Long)]);
+        assert_eq!(at(&mut alarm, 0), [None, Some(Change::Short)]);
+        // Both at once, the free units' first.
+        let mut alarm = Alarm::default();
+        assert_eq!(alarm.sample(Tally { free: 0, longest: 0 }, units), [Some(Change::Empty), Some(Change::Short)]);
     }
 
     #[test]
@@ -393,8 +516,11 @@ mod tests {
             Globals { words_at: 0x1002, ..good },
             Globals { units: 0, words: 0, ..good },
             Globals { words: 36_865, ..good },
+            Globals { heap_bytes: (18 << 20) - 16, ..good },
+            Globals { heap_bytes: 0, ..good },
+            Globals { heap_bytes: 1 << 40, units: 1 << 31, words: 1 << 26, ..good },
         ] {
-            assert!(!plausible(&bad));
+            assert!(!plausible(&bad), "{bad:?}");
         }
     }
 
