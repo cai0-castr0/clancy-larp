@@ -60,7 +60,9 @@
 //! - off: what waits of the last frame is caught up with, our lists are
 //!   waited for, and the presenting side, the feature, our pictures and
 //!   input copies are released; the title's presents go the plain way, as
-//!   in a run that never had frame generation;
+//!   in a run that never had frame generation. Lists of ours that have not
+//!   run after the wait keep the presenting side, and all they name, until
+//!   our fence says they have ([`release_parked`]);
 //! - from one count to another: the feature stays, since the count is
 //!   given to it with each evaluation (`DLSSG.MultiFrameCount`), not at its
 //!   making; our pictures are made again for the new count and its next
@@ -1529,6 +1531,9 @@ struct Presenting {
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
+    /// A wait for our lists that gave up ([`wait_for_lists`]): the value it
+    /// waited for and how it ended, so the same value is only read again.
+    deferred: Option<(u64, Drained)>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1540,6 +1545,177 @@ unsafe impl Send for NgxFeature {}
 unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+
+/// A presenting side kept in [`PRESENTING`] after frame generation went
+/// off, because lists of ours had not run ([`release_parked`]).
+static PARKED: AtomicBool = AtomicBool::new(false);
+
+/// A fence's completed value is all bits set once its device was removed:
+/// never a value reached.
+fn fence_device_removed(completed: u64) -> bool {
+    completed == u64::MAX
+}
+
+/// The fence whose completed value is `completed` reached `target`; a
+/// removed device's fence reaches nothing ([`fence_device_removed`]).
+fn fence_reached(completed: u64, target: u64) -> bool {
+    !fence_device_removed(completed) && completed >= target
+}
+
+/// How a bounded wait for our lists ended ([`wait_for_lists`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+enum Drained {
+    Reached,
+    TimedOut,
+    DeviceRemoved,
+}
+
+/// Waits for our fence, read by `completed`, to reach `sent`, for as long
+/// as `keep_waiting` says (it sleeps between reads). Only the fence's
+/// reading lets what our lists name go. A wait that gave up on `sent` is
+/// noted in `deferred`, and a later call for the same value only reads the
+/// fence again, without waiting.
+fn wait_for_lists(
+    sent: u64,
+    deferred: &mut Option<(u64, Drained)>,
+    mut completed: impl FnMut() -> u64,
+    mut keep_waiting: impl FnMut() -> bool,
+) -> Drained {
+    let mut check = || {
+        let done = completed();
+        if fence_device_removed(done) {
+            Some(Drained::DeviceRemoved)
+        } else {
+            fence_reached(done, sent).then_some(Drained::Reached)
+        }
+    };
+    if let Some(outcome) = check() {
+        *deferred = None;
+        return outcome;
+    }
+    if let Some((target, outcome)) = *deferred
+        && target == sent
+    {
+        return outcome;
+    }
+    while keep_waiting() {
+        if let Some(outcome) = check() {
+            *deferred = None;
+            return outcome;
+        }
+    }
+    // Read once more at the limit.
+    if let Some(outcome) = check() {
+        *deferred = None;
+        return outcome;
+    }
+    *deferred = Some((sent, Drained::TimedOut));
+    Drained::TimedOut
+}
+
+/// The owner in `slot`, taken out once `wait` says our lists have run;
+/// Err (left in the slot, with all it holds) if they had not.
+fn take_drained<T>(slot: &mut Option<T>, wait: impl FnOnce(&mut T) -> Drained) -> Result<Option<T>, ()> {
+    let Some(owner) = slot.as_mut() else { return Ok(None) };
+    if wait(owner) != Drained::Reached {
+        return Err(());
+    }
+    Ok(slot.take())
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::{Drained, fence_reached, take_drained, wait_for_lists};
+    use std::sync::Arc;
+
+    #[test]
+    fn only_a_reached_fence_lets_the_owner_go() {
+        let resource = Arc::new(());
+        let live = Arc::downgrade(&resource);
+        let mut slot = Some((resource, None));
+        let mut waits = 0;
+        // The first wait gives up at the limit: the owner stays in the slot.
+        let first = take_drained(&mut slot, |(_, deferred)| {
+            wait_for_lists(
+                7,
+                deferred,
+                || 5,
+                || {
+                    waits += 1;
+                    waits < 3
+                },
+            )
+        });
+        assert!(first.is_err());
+        assert_eq!(waits, 3);
+        assert!(live.upgrade().is_some(), "kept while the lists may run");
+        // The same value again is only read, not waited for.
+        let again = take_drained(&mut slot, |(_, deferred)| {
+            wait_for_lists(7, deferred, || 6, || panic!("the same value is not waited for again"))
+        });
+        assert!(again.is_err());
+        assert!(live.upgrade().is_some());
+        let done = take_drained(&mut slot, |(_, deferred)| wait_for_lists(7, deferred, || 7, || unreachable!()));
+        drop(done.expect("reached").expect("the owner"));
+        assert!(live.upgrade().is_none(), "let go once the fence reached the value");
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn a_removed_device_never_lets_go() {
+        let mut slot = Some(42);
+        let mut reads = [4, u64::MAX].into_iter();
+        let result = take_drained(&mut slot, |_| {
+            let outcome = wait_for_lists(5, &mut None, || reads.next().unwrap(), || true);
+            assert_eq!(outcome, Drained::DeviceRemoved);
+            outcome
+        });
+        assert_eq!(result, Err(()));
+        assert_eq!(slot, Some(42));
+        assert_eq!(wait_for_lists(0, &mut None, || u64::MAX, || unreachable!()), Drained::DeviceRemoved);
+        assert!(!fence_reached(u64::MAX, 0));
+        assert!(fence_reached(6, 5));
+    }
+
+    #[test]
+    fn a_new_value_is_waited_for_and_a_reached_one_clears_the_note() {
+        // A note for an older value does not stop a wait for a newer one.
+        let mut deferred = Some((2, Drained::TimedOut));
+        let mut reads = [2, 3].into_iter();
+        assert_eq!(wait_for_lists(3, &mut deferred, || reads.next().unwrap(), || true), Drained::Reached);
+        assert_eq!(deferred, None);
+        // Reached at the limit's last read.
+        let mut reads = [1, 1, 3].into_iter();
+        let mut once = true;
+        let outcome = wait_for_lists(
+            3,
+            &mut deferred,
+            || reads.next().unwrap(),
+            || std::mem::replace(&mut once, false),
+        );
+        assert_eq!(outcome, Drained::Reached);
+        assert_eq!(deferred, None);
+        // Nothing to take.
+        assert_eq!(take_drained::<u8>(&mut None, |_| unreachable!()), Ok(None));
+    }
+}
+
+/// A presenting side kept after frame generation went off ([`PARKED`]):
+/// let go of once our fence says its lists have run. Read at each of the
+/// title's presents while off.
+fn release_parked() {
+    let mut presenting = held(&PRESENTING);
+    match take_drained(&mut *presenting, Presenting::wait) {
+        Ok(Some(mut p)) => {
+            p.land();
+            PARKED.store(false, Relaxed);
+            tracing::info!("frame generation: the lists of ours kept after it went off have run; what they name is let go");
+        }
+        Ok(None) => PARKED.store(false, Relaxed),
+        Err(()) => {}
+    }
+}
 
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
@@ -1567,6 +1743,7 @@ impl Presenting {
             failures: 0,
             anchor: None,
             meter: ShownMeter::new(),
+            deferred: None,
         })
     }
 
@@ -1579,6 +1756,9 @@ impl Presenting {
         }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if fence_device_removed(finished) {
+            return;
+        }
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -1597,6 +1777,10 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if fence_device_removed(finished) {
+            // Neither what is retiring nor a list's allocator can be reused.
+            return false;
+        }
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -1780,14 +1964,37 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
+    /// Waits until every list of ours has run, for 2 s at most (a removed
+    /// device never signals); only [`Drained::Reached`] lets what they name
+    /// go. A value given up on once is only read again ([`wait_for_lists`]).
+    fn wait(&mut self) -> Drained {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(200));
+        let fence = &self.fence;
+        let outcome = wait_for_lists(
+            self.sent,
+            &mut self.deferred,
+            // SAFETY: our fence.
+            || unsafe { fence.GetCompletedValue() },
+            || {
+                let more = Instant::now() < until;
+                if more {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                more
+            },
+        );
+        if outcome != Drained::Reached {
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    ?outcome,
+                    target = self.sent,
+                    "frame generation: our lists had not run after 2 s; what they name is kept and our fence read again \
+                     later (said once)"
+                );
+            });
         }
+        outcome
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -2352,12 +2559,17 @@ fn switch(
         return current;
     }
     if wanted == 0 {
-        if let Some(mut p) = presenting.take() {
-            // The last frame's own picture before the caller presents this
-            // one; then nothing of ours runs when all of it is released.
+        // The last frame's own picture before the caller presents this
+        // one; then nothing of ours runs when all of it is released. If
+        // our lists have not run, the presenting side stays, with all
+        // they name, until they have ([`release_parked`]).
+        if let Some(p) = presenting.as_mut() {
             p.catch_up(host);
-            p.wait();
-            p.land();
+        }
+        match take_drained(presenting, Presenting::wait) {
+            Ok(Some(mut p)) => p.land(),
+            Ok(None) => {}
+            Err(()) => PARKED.store(true, Relaxed),
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -2367,6 +2579,9 @@ fn switch(
     }
     match presenting {
         Some(p) => {
+            // Also one kept after going off ([`PARKED`]): what it names
+            // still goes only behind our fence.
+            PARKED.store(false, Relaxed);
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
@@ -2422,7 +2637,10 @@ pub(crate) fn present(
     }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
-        // Off, and nothing of ours is left.
+        // Off: nothing of ours is left, or what is waits for our fence.
+        if PARKED.load(Relaxed) {
+            release_parked();
+        }
         return false;
     }
     let mut presenting = held(&PRESENTING);
@@ -2769,15 +2987,18 @@ pub(crate) fn present(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// False if one may (it had not run after the wait, or the device was
+/// removed): the caller leaves the buffers as they are and tries again at
+/// the next present.
+pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else { return true };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    p.wait() == Drained::Reached
 }
 
 /// Whether a frame the generator was told to start over at (`reset`) shows
@@ -3027,7 +3248,7 @@ fn pacer() {
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let made = fence_reached(unsafe { p.fence.GetCompletedValue() }, value);
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
