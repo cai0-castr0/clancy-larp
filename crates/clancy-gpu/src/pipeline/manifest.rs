@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 168] = [
+const RUNTIME_ONLY: [&str; 169] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -439,6 +439,9 @@ const RUNTIME_ONLY: [&str; 168] = [
     // after a removal, not how they are described.
     "CLANCY_STRIKE_STOPPED_LIST",
     "CLANCY_WARM_BAD_RETRY",
+    // Whether the title's MSAA resolves are checked before they are
+    // recorded (`crate::list` `resolve`): commands in a list, not pipelines.
+    "CLANCY_RESOLVE_CHECK",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
