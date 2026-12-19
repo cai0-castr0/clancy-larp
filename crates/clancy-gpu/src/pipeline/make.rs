@@ -2392,6 +2392,11 @@ const HOLD_STUCK: Duration = Duration::from_secs(180);
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the title's render phases are built ([`PHASES_DONE`]): the world's load is over.
+pub(crate) fn world_phases_built() -> bool {
+    PHASES_DONE.load(Ordering::Relaxed)
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
