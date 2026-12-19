@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 170] = [
+const RUNTIME_ONLY: [&str; 172] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -445,6 +445,14 @@ const RUNTIME_ONLY: [&str; 170] = [
     // Whether MVFG is sized by the motion vectors' grid (`crate::dlssfg`,
     // `crate::mvfg`): its own passes, not the title's pipelines.
     "CLANCY_MVFG_MOTION_GRID",
+    // Whether a new translation in the shader cache is flushed to disk before it is kept or
+    // ends in a checksum (`crate::shader_cache`): how an entry is written, not its translation
+    // nor how a pipeline is made.
+    "CLANCY_SHADER_CACHE_FAST_WRITE",
+    // Whether the translations' host code is let go from memory and translated again for a
+    // pipeline made later (`super::release_code`): the same code, by its BLAKE3, or the
+    // same bindings; memory, not how a pipeline is described.
+    "CLANCY_RELEASE_SHADER_CODE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];

@@ -640,6 +640,24 @@ code came from:
   scaled_depth, SCALE_DEPTH; src/dlssfg.rs Generator::input_size,
   input_sizes_fit). The AMD swap chain part of 7a13e445b was not taken:
   here that context is a feature retired behind the same fence.
+  1.11: from commit 92a9e4083 by Dr.Jumbled (#118, with vanya890), the shader
+  cache's new translations written without a flush of the disk each, ended
+  with a BLAKE3 checksum their reads check, behind
+  CLANCY_SHADER_CACHE_FAST_WRITE (crates/clancy-pipeline/src/cache.rs
+  Durability, read_entry, verify_trailer; crates/clancy-gpu/src/
+  shader_cache.rs durability, cached); and the translated shaders' host code
+  kept apart from what draws read, let go from memory once the pipelines
+  queued at the start are made and when the commit guard pauses, and
+  translated again from the shader cache for a pipeline made later, kept if
+  its BLAKE3 is the one taken before, behind CLANCY_RELEASE_SHADER_CODE
+  (crates/clancy-gpu/src/pipeline.rs Code, release_code, Shader::dxil;
+  pipeline/host.rs Stage::dxil, HostPipeline::make; pipeline/make.rs
+  progress); from commit 86df00ec2 by Dr.Jumbled (#185), the release asked
+  again at each 30-second commit sample that finds the headroom still low
+  (pipeline/make.rs low_sample_releases_code). The rest of 92a9e4083 (its
+  background writer's dropped-write counts, the command allocators' cap,
+  the compile permits and the two blob writers) was not taken. The commits
+  keep the original author line.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
