@@ -619,6 +619,13 @@ code came from:
   3592426e3e9142d8 stopped at 4096 passes
   (shaders/replace/3592426e3e9142d8.compute.hlsl). The commits keep the
   original author line.
+- Ideas read in PengVIn (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, by PengVIn,
+  GPL-3.0-or-later, commit bd66bed, crates/pengvin-loader/src/constant_heap.rs)
+  and written anew here in 1.11, no code taken: where the title keeps its heap
+  of per-instance shader constants and that heap's bitmap, that a far camera
+  with a narrow field of view empties it, and its free units counted and
+  logged once a minute (apps/clancy/src/constant_heap.rs,
+  CLANCY_CONSTANT_HEAP_WATCH).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

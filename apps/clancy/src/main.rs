@@ -31,6 +31,7 @@ macro_rules! eprintln {
 mod advisor;
 mod agility;
 mod census;
+mod constant_heap;
 mod copyback;
 #[cfg(windows)]
 mod fetch;

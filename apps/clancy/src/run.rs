@@ -350,6 +350,8 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // The constant heap's free units, counted on a thread of its own (`CLANCY_CONSTANT_HEAP_WATCH`).
+    crate::constant_heap::watch(&hash, image.base());
     // Direct 1:1 mouse camera (`CLANCY_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { clancy_hle::mousehook::install(image.base()) };
