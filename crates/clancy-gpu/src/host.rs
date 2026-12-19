@@ -20505,6 +20505,13 @@ pub fn ask_borderless(on: Option<bool>) {
     }
 }
 
+/// Whether the window the picture is shown in is borderless over its monitor now, as
+/// [`borderless_now`] reads it; none while no window is shown.
+pub fn shown_borderless() -> Option<bool> {
+    let shown = SHOWN_IN.load(Ordering::Acquire);
+    (shown != 0).then(|| borderless_now(shown))
+}
+
 /// The menu's line for the borderless option.
 pub fn borderless_status() -> String {
     if borderless_now(SHOWN_IN.load(Ordering::Acquire)) {
