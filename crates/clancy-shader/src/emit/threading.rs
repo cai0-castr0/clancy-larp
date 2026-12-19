@@ -4,7 +4,6 @@
 use crate::gfx10::{Fields, Operand, Valu};
 use crate::ir::{Exit, Program, Reg, Value};
 use crate::structure::{Atom, Bool, Bools, LaneExit, Structured};
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 fn plain(v: &Valu) -> bool {
@@ -135,11 +134,17 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
 
 /// What `when` comes to with the comparisons that `known` tells (by the mask each writes),
 /// tested the earliest first whatever the order of the table. The first test it does not
-/// tell stops the proof.
+/// tell stops the proof, as does a copy of the table grown past its room (its results are
+/// wrong from then on). The table is copied, without its memo, only once a test is told.
 fn decided(bools: &Bools, when: Bool, known: impl Fn(Value) -> Option<bool>) -> Option<bool> {
-    let (mut bools, mut cond) = (Cow::Borrowed(bools), when);
-    while let Some(first @ Atom::Lane(id)) = bools.support(cond).first().copied() {
-        cond = bools.to_mut().with(cond, first, known(id)?);
+    let (mut own, mut cond) = (None::<Bools>, when);
+    while let Some(first @ Atom::Lane(id)) = own.as_ref().unwrap_or(bools).support(cond).first().copied() {
+        let yes = known(id)?;
+        let b = own.get_or_insert_with(|| bools.same_nodes());
+        cond = b.with(cond, first, yes);
+        if b.overflowed() {
+            return None;
+        }
     }
     match cond {
         Bool::TRUE => Some(true),
@@ -164,6 +169,26 @@ mod tests {
             assert_eq!(decided(&b, both, only(1, false)), None);
             assert_eq!(decided(&b, both, only(0, true)), None);
             assert_eq!(decided(&b, both, |_| Some(true)), Some(true));
+        }
+    }
+
+    /// A copy of the table with no room for the node a test needs proves nothing: the node it
+    /// could not make reads as false, which would send every lane the other way.
+    #[test]
+    fn a_full_table_decides_no_branch() {
+        // `x and y or z` where `x` holds: in the first order (the earliest atom at the root) a
+        // node already there, in the second (the latest) a new one, `y or z`.
+        for (mut b, when_full) in Bools::in_both_orders().into_iter().zip([Some(true), None]) {
+            let [x, y, z] = [0, 1, 2].map(|n| b.atom(Atom::Lane(Value(n)), n as usize));
+            let both = b.and(x, y);
+            let when = b.or(both, z);
+            let only_x = |v: Value| (v == Value(0)).then_some(true);
+            let all = |_: Value| Some(true);
+            assert_eq!(decided(&b, when, only_x), None);
+            assert_eq!(decided(&b, when, all), Some(true));
+            b.fill_up();
+            assert_eq!(decided(&b, when, only_x), None);
+            assert_eq!(decided(&b, when, all), when_full);
         }
     }
 }

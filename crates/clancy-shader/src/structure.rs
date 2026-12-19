@@ -115,6 +115,13 @@ pub struct Bools {
 /// block.
 const NEWEST_FIRST: u32 = u32::MAX >> 1;
 
+#[cfg(test)]
+thread_local! {
+    /// [`MAX_NODES`] for a table in the order [`NEWEST_FIRST`] on this thread: lower in a test
+    /// of [`structure_wide`]'s way back to the other order.
+    static NEWEST_FIRST_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_NODES) };
+}
+
 /// The tables below have small integer keys; SipHash dominated run time.
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 type Set<K> = HashSet<K, BuildHasherDefault<Fx>>;
@@ -294,7 +301,7 @@ impl Bools {
     }
 
     /// A table with the nodes and variables of `self`, without its memo of results.
-    fn same_nodes(&self) -> Self {
+    pub(crate) fn same_nodes(&self) -> Self {
         Bools {
             nodes: self.nodes.clone(),
             unique: self.unique.clone(),
@@ -387,7 +394,7 @@ impl Bools {
             }
             at = (at + 1) & mask;
         }
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.max_nodes() {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
@@ -625,6 +632,24 @@ impl Bools {
     /// Whether more nodes were asked for than the table holds: every result since is wrong.
     pub(crate) fn overflowed(&self) -> bool {
         self.overflow
+    }
+
+    /// The nodes the table holds at most: [`MAX_NODES`] (in a test, fewer in the order
+    /// [`NEWEST_FIRST`] where it asks so).
+    fn max_nodes(&self) -> usize {
+        #[cfg(test)]
+        if self.flip == NEWEST_FIRST {
+            return NEWEST_FIRST_NODES.get();
+        }
+        MAX_NODES
+    }
+
+    /// The table padded with nodes nothing refers to until it holds all it can: the next new
+    /// node overflows it.
+    #[cfg(test)]
+    pub(crate) fn fill_up(&mut self) {
+        let pad = (TERMINAL, Bool::FALSE, Bool::FALSE);
+        self.nodes.resize(self.max_nodes(), pad);
     }
 
     /// The variable of `atom` as a boolean, if any function so far depends on it.
@@ -2205,13 +2230,18 @@ mod tests {
             let mut pick = || pool[next(&mut state) as usize % pool.len()];
             let (f, g, h) = (pick(), pick(), pick());
             let a = next(&mut state) as u32 % ATOMS;
-            let mut on = |b: &mut Bools, f: Bool, g: Bool, h: Bool| match step % 6 {
+            let on = |b: &mut Bools, f: Bool, g: Bool, h: Bool| match step % 8 {
                 0 => b.and(f, g),
                 1 => b.xor(f, g),
                 2 => b.ite(f, g, h),
                 3 => b.given(f, g),
                 4 => b.forget(f, a as usize, &mut Map::default()),
-                _ => b.with(f, Atom::Lane(Value(a)), step % 12 == 5),
+                5 => b.with(f, Atom::Lane(Value(a)), step % 16 == 5),
+                6 => b.forget_where(f, &|born| born % 3 == a as usize % 3),
+                _ => {
+                    let var = b.var(Atom::Lane(Value(a))).expect("every atom made");
+                    b.compose(f, var, g)
+                }
             };
             let (x, y) = (on(&mut old, f.0, g.0, h.0), on(&mut new, f.1, g.1, h.1));
             for lanes in 0..1 << ATOMS {
@@ -2219,6 +2249,13 @@ mod tests {
             }
             assert_eq!(old.support(x), new.support(y));
             assert_eq!(old.implies(f.0, g.0), new.implies(f.1, g.1));
+            // Whether some lane meets the three at once, each held or not: the same in both,
+            // and so (the search small enough never to give up) in every lane checked.
+            let held = [next(&mut state) & 1 != 0, next(&mut state) & 2 != 0, next(&mut state) & 4 != 0];
+            let (o, n) = ([f.0, g.0, x], [f.1, g.1, y]);
+            let met = (0..1u32 << ATOMS).any(|lanes| (0..3).all(|i| holds(&old, o[i], lanes) == held[i]));
+            assert_eq!(old.meet(&[(o[0], held[0]), (o[1], held[1]), (o[2], held[2])]), met, "step {step}");
+            assert_eq!(new.meet(&[(n[0], held[0]), (n[1], held[1]), (n[2], held[2])]), met, "step {step}");
             pool.push((x, y));
         }
         let (mut a, mut b) = (Reordered::new(&old), Reordered::new(&new));
@@ -2245,6 +2282,149 @@ mod tests {
             b.nodes.len() - before
         });
         assert!(grown[0] > 200 && grown[1] <= 2, "{grown:?}");
+    }
+
+    // Synthetic GFX10 words. Scalar operands: s0-s105, vcc 106, exec 126, the integers 0-64
+    // from 128; a VGPR as a VALU source from 256.
+    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | op << 8 | ssrc0
+    }
+    const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0x8000_0000 | op << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
+    }
+    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | op << 16 | ssrc1 << 8 | ssrc0
+    }
+    /// A branch from `at` to `to` (byte offsets).
+    const fn sopp_branch(op: u32, at: u32, to: u32) -> u32 {
+        0xBF80_0000 | op << 16 | ((to - at - 4) / 4)
+    }
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+    const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+        0x7C00_0000 | op << 17 | vsrc1 << 9 | src0
+    }
+    const fn int(n: u32) -> u32 {
+        128 + n
+    }
+    const VCC: u32 = 106;
+    const EXEC_LO: u32 = 126;
+    const S_MOV_B32: u32 = 0x03;
+    const S_AND_SAVEEXEC_B64: u32 = 0x24;
+    const S_OR_B64: u32 = 0x11;
+    const S_CMP_EQ_U32: u32 = 0x06;
+    const S_CBRANCH_SCC1: u32 = 0x05;
+    const S_CBRANCH_EXECZ: u32 = 0x08;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const V_MOV_B32: u32 = 0x01;
+    const V_READFIRSTLANE_B32: u32 = 0x02;
+    const V_CMP_EQ_U32: u32 = 0xc2;
+    const V_CMP_GT_U32: u32 = 0xc4;
+
+    /// Wave64 programs with branches on lane masks: two nested, and one around a first-lane
+    /// read that a scalar branch then goes by.
+    fn branching_programs() -> Vec<Program> {
+        let nested = [
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x08, 0x2c),
+            vopc(V_CMP_EQ_U32, int(1), 1),
+            sop1(S_AND_SAVEEXEC_B64, 2, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x14, 0x20),
+            vop1(V_MOV_B32, 2, int(1)),
+            vop1(V_MOV_B32, 3, int(2)),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 2),
+            vop1(V_MOV_B32, 4, int(3)),
+            vop1(V_MOV_B32, 5, int(4)),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            vop1(V_MOV_B32, 1, int(0)),
+            S_ENDPGM,
+        ];
+        let behind = [
+            sop1(S_MOV_B32, 4, int(0)),
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x0c, 0x14),
+            vop1(V_READFIRSTLANE_B32, 4, 256),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            sopc(S_CMP_EQ_U32, 4, int(0)),
+            sopp_branch(S_CBRANCH_SCC1, 0x1c, 0x24),
+            vop1(V_MOV_B32, 1, int(0)),
+            S_ENDPGM,
+        ];
+        [&nested[..], &behind[..]]
+            .iter()
+            .map(|words| {
+                let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                crate::ir::build(&code, true, 8).expect("builds")
+            })
+            .collect()
+    }
+
+    /// Whether `a` and `b`, structured in either order, give each block the same exit, reach
+    /// and guards, and each mask the same lane bit: alike in the lowering's table.
+    fn same_structure(a: &Structured, b: &Structured) -> bool {
+        let (mut ra, mut rb) = (Reordered::new(&a.bools), Reordered::new(&b.bools));
+        let mut same = |x: Bool, y: Bool| {
+            let x = ra.import(&a.bools, x).expect("imports");
+            let y = rb.import(&b.bools, y).expect("imports");
+            alike(&ra, x, &rb, y)
+        };
+        let exits = a.exits.iter().zip(&b.exits).all(|pair| match pair {
+            (
+                LaneExit::Branch { when: x, taken: t, not_taken: n },
+                LaneExit::Branch { when: y, taken: u, not_taken: m },
+            ) => t == u && n == m && same(*x, *y),
+            (x, y) => x == y,
+        });
+        let reach = a.reach.iter().zip(&b.reach).all(|(&x, &y)| same(x, y));
+        let guards = a.guards.iter().zip(&b.guards).all(|(x, y)| {
+            x.len() == y.len()
+                && x.iter().zip(y).all(|g| match g {
+                    (Some(x), Some(y)) => same(*x, *y),
+                    (x, y) => x == y,
+                })
+        });
+        let masks = a.masks.len() == b.masks.len()
+            && a.masks.iter().all(|(v, &x)| b.masks.get(v).is_some_and(|&y| same(x, y)));
+        a.exits.len() == b.exits.len() && a.reach.len() == b.reach.len() && exits && reach && guards && masks
+    }
+
+    /// The structurisation in either order: every block's exit, reach and guards, and every
+    /// mask, the same functions; a whole-wave branch too.
+    #[test]
+    fn either_order_structures_alike() {
+        for (n, p) in branching_programs().iter().enumerate() {
+            for wide in [HashSet::new(), HashSet::from([0])] {
+                let old = structure_in(p, &wide, 0).expect("structures");
+                let new = structure_in(p, &wide, NEWEST_FIRST).expect("structures");
+                assert!(old.exits.iter().any(|e| matches!(e, LaneExit::Branch { .. })), "program {n}");
+                assert!(same_structure(&old, &new), "program {n}, wide {wide:?}");
+            }
+        }
+    }
+
+    /// A program whose table overflows in the newer order is structured in the other: the
+    /// same tables as that order gives by itself.
+    #[test]
+    fn too_large_in_the_newer_order_goes_back_to_the_other() {
+        let p = &branching_programs()[0];
+        let wide = HashSet::new();
+        let old = structure_in(p, &wide, 0).expect("structures");
+        NEWEST_FIRST_NODES.set(4);
+        let new = structure_in(p, &wide, NEWEST_FIRST);
+        let back = structure_wide(p, &wide);
+        NEWEST_FIRST_NODES.set(MAX_NODES);
+        assert_eq!(new.err(), Some(TOO_LARGE));
+        let back = back.expect("structures in the other order");
+        assert_eq!(back.bools.flip, 0);
+        assert_eq!(back.bools.nodes, old.bools.nodes);
+        assert_eq!(back.exits, old.exits);
+        assert_eq!(back.reach, old.reach);
+        assert_eq!(back.guards, old.guards);
+        // and with room, the newer order
+        assert_eq!(structure_wide(p, &wide).expect("structures").bools.flip, NEWEST_FIRST);
     }
 
     #[test]
