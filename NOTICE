@@ -666,6 +666,17 @@ code came from:
   with a narrow field of view empties it, and its free units counted and
   logged once a minute (apps/clancy/src/constant_heap.rs,
   CLANCY_CONSTANT_HEAP_WATCH).
+- VODKA (https://github.com/skuza-oss/vodka, by skuza and its contributors),
+  GPL-3.0-or-later, in 1.11: from pull request #4224, commit da135e6e4 by
+  Vukolak with CoverRat (brought into VODKA's main as 9eaebdc by skuzadev;
+  the table's three lines are CoverRat's, the programs' names, their group
+  counts and the render-size arithmetic mirjomi's; the same change is in
+  vodka-rdna, https://github.com/VGLALALA/vodka-rdna, by VGLALALA, commit
+  02c46ad), the trail map pass (0f303afc7d91c03a) and both in-scattering
+  passes (1a90e86251be0059, 731a39171b568298) put among the indirect
+  dispatches run in parts of at most 65,535 groups in x, and the test that
+  pins them (crates/clancy-gpu/src/indirect.rs OVER, over_tests). The
+  commit keeps the original author line.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
