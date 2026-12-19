@@ -18244,7 +18244,11 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                // Frame generation's lists may still write its buffers:
+                // made again at a later present.
+                return None;
+            }
             crate::latewarp::before_resize();
             crate::slfg::resizing();
             // Also retire windows whose destruction we did not observe.
@@ -18270,7 +18274,11 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                // Frame generation's lists may still name them: resized at
+                // a later present.
+                return None;
+            }
             crate::latewarp::before_resize();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.

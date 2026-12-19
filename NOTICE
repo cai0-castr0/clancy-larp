@@ -619,6 +619,27 @@ code came from:
   3592426e3e9142d8 stopped at 4096 passes
   (shaders/replace/3592426e3e9142d8.compute.hlsl). The commits keep the
   original author line.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  1.11, three fixes by ExzoTikStyle, the commits keeping the original
+  author line: from commit cbd731a51 (#6862), the title's MSAA resolves
+  checked before they are recorded (2D textures, an MSAA source into a
+  single-sampled destination, subresources in range, extents that fit a
+  rectangle), one D3D12 refuses skipped and said once, and one of unlike
+  bases, array sizes or mips recorded as a region bounded by both selected
+  mips, behind CLANCY_RESOLVE_CHECK (crates/clancy-gpu/src/list.rs resolve,
+  resolve_dispatch, resolve_extent); from commit 7a13e445b (#242), frame
+  generation's presenting side kept until its fence says its lists have
+  run, when generation goes off and before a resize, and a removed
+  device's fence never read as reached (crates/clancy-gpu/src/dlssfg.rs
+  wait_for_lists, take_drained, release_parked, before_resize; src/host.rs
+  present); from commit 4096bfc23 (#6863), MVFG's replaced copies of the
+  frame before retired behind the fence and made again for any other
+  dimension, array size, mips or samples, and its context sized by the
+  motion vectors' grid with the depth taken to it by a pass of its own,
+  behind CLANCY_MVFG_MOTION_GRID (crates/clancy-gpu/src/mvfg.rs History,
+  scaled_depth, SCALE_DEPTH; src/dlssfg.rs Generator::input_size,
+  input_sizes_fit). The AMD swap chain part of 7a13e445b was not taken:
+  here that context is a feature retired behind the same fence.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
