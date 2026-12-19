@@ -109,6 +109,22 @@ pub(crate) fn asked() -> u64 {
     ASKED.load(Relaxed)
 }
 
+/// Whether the budget [`ask`] is given was chosen in the settings menu (F10's
+/// card budget), not on the command line.
+static ASKED_IN_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The launch's budget ([`ask`]) was chosen in the settings menu (`true`) or
+/// on the command line or not at all (`false`), for the lines that say where
+/// a choice by the card's memory came from. Call before the title runs.
+pub fn named_in_menu(menu: bool) {
+    ASKED_IN_MENU.store(menu, Relaxed);
+}
+
+/// [`named_in_menu`].
+pub(crate) fn asked_in_menu() -> bool {
+    ASKED_IN_MENU.load(Relaxed)
+}
+
 /// `CLANCY_CARD_BUDGET_FOLLOW` (off), for a run with `--card-budget` that is to behave as a small
 /// card: the named budget falls as the system's own does. Windows takes 400 to 1,000 MB off an
 /// 8 GB card's budget within a minute of the world's first frames (7365 to 6642, 7378 to 6389 and

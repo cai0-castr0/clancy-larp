@@ -1143,7 +1143,8 @@ fn lay_out(
 /// See [`lay_out`].
 ///
 /// By default 1 (all of them) on a card with 10 GiB of its own or more, 0 (any page
-/// shared, as before 1.5.2) under that ([`share_min_for_card`]). With any page shared, the colour
+/// shared, as before 1.5.2) under that, a budget named under the card's own (`--card-budget` or
+/// the settings menu's) counting as the card's ([`share_min_default`]). With any page shared, the colour
 /// copy of the scene the water reads in the next frame (2560x1440
 /// R11G11B10, six mips) overlapped, as one range of the heap, the whole of
 /// members the title has it share 13 to 99% of its pages with, and the
@@ -1192,7 +1193,8 @@ fn the_water_copy_has_its_own_memory_by_default_and_the_variables_win() {
 }
 
 /// `CLANCY_ALIAS_PACK_BEST` (off; `1` turns it on): where members overlap wherever the title has
-/// them share any of their pages ([`share_min`] under 1: cards under 10 GiB), the layout is also
+/// them share any of their pages ([`share_min`] under 1: cards under 10 GiB, or a budget named
+/// under that), the layout is also
 /// packed asking more of each pair ([`PACK_TRIES`]), and the packing whose heaps come to the
 /// least is kept. Each of those lets a subset of the pairs [`share_min`] lets overlap do so
 /// ([`may_overlap`]), so none overlaps where the title does not have it share pages. The heaps
@@ -1285,18 +1287,65 @@ fn packing_again_lets_overlap_only_pairs_the_title_shares_and_keeps_the_smallest
 fn share_min() -> f64 {
     static MIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
-        std::env::var("CLANCY_ALIAS_SHARE_MIN")
+        let asked = std::env::var("CLANCY_ALIAS_SHARE_MIN")
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite())
-            .map_or_else(
-                || share_min_for_card(crate::host::host().map_or(0, |h| h.adapter_memory())),
-                |v| v.clamp(0.0, 1.0),
-            )
+            .map(|v| v.clamp(0.0, 1.0));
+        if let Some(min) = asked {
+            tracing::info!(min, "alias pool: targets overlap where the title has them share this part of the smaller one's pages, by CLANCY_ALIAS_SHARE_MIN");
+            return min;
+        }
+        let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let (min, memory, from) = share_min_default(physical, crate::cardmem::asked(), crate::cardmem::asked_in_menu());
+        tracing::info!(
+            min,
+            memory_mb = memory >> 20,
+            card_mb = physical >> 20,
+            "alias pool: targets overlap where the title has them share this part of the smaller one's pages (1 at \
+             10 GiB or more, 0 under; CLANCY_ALIAS_SHARE_MIN sets it), by the card's memory from {}",
+            from.said()
+        );
+        min
     })
 }
 
-/// [`share_min`]'s default for a card of `physical` bytes of its own: 1 at 10 GiB or more,
+/// Where the card's memory [`share_min`]'s default goes by came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryFrom {
+    /// The card's own.
+    Card,
+    /// `--card-budget` on the command line.
+    CommandLine,
+    /// The settings menu's card budget (F10).
+    Menu,
+}
+
+impl MemoryFrom {
+    fn said(self) -> &'static str {
+        match self {
+            Self::Card => "the card's own",
+            Self::CommandLine => "--card-budget",
+            Self::Menu => "the settings menu's card budget (F10)",
+        }
+    }
+}
+
+/// [`share_min`]'s default: by the card's own memory `physical`, or by the budget the launch
+/// named (`named`, 0 for none; `in_menu` where the settings menu chose it) where that is lower,
+/// as every other rule for small cards goes (`crate::cardmem::small_card`). A 12 or 16 GB card
+/// run at a budget under 10 GiB packs as such a card does; with no budget named, or one at or
+/// over the card's, the card's own decides.
+fn share_min_default(physical: u64, named: u64, in_menu: bool) -> (f64, u64, MemoryFrom) {
+    let (memory, from) = if named != 0 && (physical == 0 || named < physical) {
+        (named, if in_menu { MemoryFrom::Menu } else { MemoryFrom::CommandLine })
+    } else {
+        (physical, MemoryFrom::Card)
+    };
+    (share_min_for_card(memory), memory, from)
+}
+
+/// [`share_min`]'s default for a card of `physical` bytes (its own, or a budget named under it): 1 at 10 GiB or more,
 /// 0 under (and with no figure). All pages shared costs about 0.9 GB of card memory (1129 to
 /// 2045 MB at 1440p), and on 8 GB cards the device-removed reports (#3, #36, #39, RX 6600)
 /// had the card's memory past its budget: there the dots at waterlines are kept as in 1.5.1
@@ -1369,7 +1418,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod share_min_tests {
-    use super::share_min_for_card;
+    use super::{MemoryFrom, share_min_default, share_min_for_card};
 
     #[test]
     fn all_pages_on_cards_of_ten_gib_or_more_any_page_under() {
@@ -1377,6 +1426,26 @@ mod share_min_tests {
         assert_eq!(share_min_for_card(10 << 30), 1.0);
         assert_eq!(share_min_for_card((8 << 30) - (46 << 20)), 0.0);
         assert_eq!(share_min_for_card(0), 0.0);
+    }
+
+    #[test]
+    fn a_budget_named_under_the_card_decides_as_a_card_of_that_memory() {
+        const MB: u64 = 1 << 20;
+        let (card16, card12, card8) = (16176 * MB, 12 << 30, 8 << 30);
+        // No budget named: the card's own, as before.
+        assert_eq!(share_min_default(card16, 0, false), (1.0, card16, MemoryFrom::Card));
+        assert_eq!(share_min_default(card8, 0, false), (0.0, card8, MemoryFrom::Card));
+        // A 16 or 12 GB card at a budget under 10,240 MB: a small card's, and where it came from.
+        assert_eq!(share_min_default(card16, 7178 * MB, false), (0.0, 7178 * MB, MemoryFrom::CommandLine));
+        assert_eq!(share_min_default(card12, 8192 * MB, true), (0.0, 8192 * MB, MemoryFrom::Menu));
+        assert_eq!(share_min_default(card16, 10239 * MB, true), (0.0, 10239 * MB, MemoryFrom::Menu));
+        // At 10,240 MB or more: all pages, as the card's own would.
+        assert_eq!(share_min_default(card16, 10240 * MB, false), (1.0, 10240 * MB, MemoryFrom::CommandLine));
+        assert_eq!(share_min_default(card16, 12288 * MB, true), (1.0, 12288 * MB, MemoryFrom::Menu));
+        // A budget over the card's own changes nothing.
+        assert_eq!(share_min_default(card8, 12288 * MB, true), (0.0, card8, MemoryFrom::Card));
+        // The card's memory not known: the budget named.
+        assert_eq!(share_min_default(0, 8192 * MB, false), (0.0, 8192 * MB, MemoryFrom::CommandLine));
     }
 }
 
