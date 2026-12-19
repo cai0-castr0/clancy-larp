@@ -52,6 +52,11 @@ pub(crate) fn in_use() -> bool {
     CACHE.get().is_some()
 }
 
+/// The cache translations are kept in, if any ([`use_shader_cache`]).
+pub(crate) fn cache() -> Option<&'static Cache> {
+    CACHE.get()
+}
+
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
@@ -223,24 +228,25 @@ fn lf_line_ends(source: &str) -> std::borrow::Cow<'_, str> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| clancy_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    host_shader_in(CACHE.get(), container, false)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`clancy_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| clancy_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    host_shader_in(CACHE.get(), container, true)
 }
 
-fn translation(
-    container: &[u8],
-    id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    match CACHE.get() {
+/// [`host_shader`] (with `quad`, [`host_shader_quad_masked`]) from `cache`, or translated
+/// without one with `None`: the same translator, the same bytes, only not looked up nor kept.
+pub(crate) fn host_shader_in(cache: Option<&Cache>, container: &[u8], quad: bool) -> Result<HostShader, String> {
+    let translate = move |c: &[u8]| {
+        let done = if quad { clancy_shader::emit::translate_quad_masked(c) } else { clancy_shader::emit::translate(c) };
+        done.map_err(|e| e.to_string())
+    };
+    let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    match cache {
         Some(cache) => {
             let (translator, rules) = translator_key(container);
             cached(
@@ -754,6 +760,98 @@ fn an_entry_cut_short_is_translated_again_under_either_durability() {
             assert_eq!(look(b"program", 99), stub(2 + k as u8), "{durability:?}: cut {k} kept again");
         }
         std::fs::remove_dir_all(dir).expect("remove test cache");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_entry_of_1_10_is_a_hit_for_the_checked_cache_and_stays_as_it_is() {
+    use std::sync::atomic::AtomicUsize;
+
+    let stub = HostShader {
+        stage: HwStage::Cs,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, 1, 2, 3],
+        user_data: vec![UserData { index: 0, slot: 2, root: RootType::Table, dword: 1 }],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: vec![3],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: vec![(4, 9)],
+    };
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("clancy-shader-110-{}-{unique}", std::process::id()));
+    let translations = AtomicUsize::new(0);
+    let look = |cache: &Cache| {
+        cached(cache, "shader.dxil", &[5; 32], false, false, &[0; 32], b"program of 1.10", |_| {
+            translations.fetch_add(1, Ordering::Relaxed);
+            Ok(stub.clone())
+        })
+        .expect("translation")
+    };
+    // Written as 1.10 writes it: flushed, no checksum.
+    let old = Cache::open(&dir).expect("open cache");
+    assert_eq!(look(&old), stub);
+    let entry = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .flat_map(|d| std::fs::read_dir(d.path()).unwrap().filter_map(Result::ok))
+        .map(|e| e.path())
+        .find(|p| p.is_file())
+        .expect("the entry on disk");
+    let as_written = std::fs::read(&entry).unwrap();
+    assert_eq!(as_written, encode(&stub), "1.10's format: the encoding alone");
+    // Read by this build's cache, which writes the checksum: a hit, not translated again, and
+    // the entry not written again.
+    let new = Cache::open(&dir).expect("reopen cache").with_durability(Durability::Checked);
+    assert_eq!(look(&new), stub);
+    assert_eq!(translations.load(Ordering::Relaxed), 1);
+    assert_eq!(std::fs::read(&entry).unwrap(), as_written);
+    std::fs::remove_dir_all(dir).expect("remove test cache");
+}
+
+#[cfg(test)]
+#[test]
+fn an_entry_of_1_10_never_ends_in_the_checksum_mark() {
+    // The encoding ends in the count of its slot views (0: four zero bytes) or in the last
+    // one's (slot as a word, entry): the slot's word has its three high bytes zero, so the
+    // eight last bytes can never be the mark's, whatever the entry.
+    const MARK: &[u8; 8] = b"CLYCHK1\0";
+    let mark_tail = u32::from_le_bytes([MARK[4], MARK[5], MARK[6], MARK[7]]);
+    let base = HostShader {
+        stage: HwStage::Ps,
+        dxil: MARK.to_vec(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    let mut shapes = vec![base.clone()];
+    for slot in 0..=u8::MAX {
+        for entry in [0, 1, mark_tail, u32::MAX] {
+            shapes.push(HostShader { slot_views: vec![(0, 0), (slot, entry)], ..base.clone() });
+        }
+    }
+    for shader in &shapes {
+        let bytes = encode(shader);
+        assert!(!bytes.ends_with(MARK), "{:?}", shader.slot_views);
+        assert_eq!(decode(&bytes).as_ref(), Some(shader));
     }
 }
 

@@ -2637,6 +2637,8 @@ fn progress() {
                     }
                 }
             }
+            // The next slice of a release of the translations' code under way, a slice a turn.
+            super::release_some();
             // The pause seen here or by a pipeline's maker ([`CODE_RELEASE_ASKED`]).
             if CODE_RELEASE_ASKED.swap(false, Ordering::Relaxed) {
                 super::release_code("Windows commit headroom under 4 GiB");
