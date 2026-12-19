@@ -2734,7 +2734,9 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
-    let grid = mvfg_motion_grid();
+    // Only for MVFG (no other generator makes its passes), and only with its
+    // depth pass made: without it, sized by the depth as before.
+    let grid = generator == Generator::Mvfg && mvfg_motion_grid() && crate::mvfg::depth_pass_ready();
     let wanted = Made {
         generator,
         picture,
@@ -3053,8 +3055,10 @@ fn kept_at_reset(reset: bool, proxied: bool, on: bool) -> bool {
 
 /// `CLANCY_MVFG_MOTION_GRID` (on unless an off word): MVFG's context is made
 /// for the motion vectors' grid, and the depth is taken to that grid where
-/// the vectors are at the display's size ([`Generator::input_size`]). Off:
-/// sized by the depth, as before. Read once.
+/// the vectors are at the display's size ([`Generator::input_size`]); not
+/// where MVFG's depth pass could not be made ([`crate::mvfg::depth_pass_ready`]).
+/// Off: sized by the depth, as before. The step aside of a frame whose sizes
+/// do not fit our copies ([`input_sizes_fit`]) holds either way. Read once.
 fn mvfg_motion_grid() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {

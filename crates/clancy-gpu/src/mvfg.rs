@@ -57,8 +57,9 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
+/// Made apart from the others, with its own root signature: one that fails leaves it out alone ([`Shared::scale`]).
 const SCALE_DEPTH: usize = 8;
-const PASSES: usize = 9;
+const PASSES: usize = 8;
 
 // DISPLAY_RESOLUTION_MV changes only the motion grid. MVFG loads depth and motion at the same
 // integer coordinates, so map depth to that grid once, before both generation and the history copy.
@@ -156,7 +157,9 @@ pub(crate) struct Frame<'a> {
 /// The root signatures, the pipelines and the heap, made once for the run.
 struct Shared {
     root: ID3D12RootSignature,
-    depth_root: ID3D12RootSignature,
+    /// The depth pass's root signature and pipeline ([`SCALE_DEPTH`]); None if either could not be made, and then the
+    /// depth is never taken to the motion grid ([`depth_pass_ready`]).
+    scale: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     pipelines: Vec<ID3D12PipelineState>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -173,6 +176,66 @@ unsafe impl Sync for Shared {}
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+}
+
+/// Compiles `source` (cs_5_1) and makes its pipeline with `root`; Err names pass `pass`.
+fn pipeline(device: &ID3D12Device, source: &str, root: &ID3D12RootSignature, pass: usize) -> Result<ID3D12PipelineState, String> {
+    let code = crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+    // SAFETY: the description points at the live code and root signature through the call.
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))
+}
+
+/// The depth pass, if it could be made: one that could not is said and left out, and the other passes (MVFG's and
+/// the interface's) stay.
+fn optional_pass<T>(made: Result<T, String>) -> Option<T> {
+    match made {
+        Ok(pass) => Some(pass),
+        Err(why) => {
+            tracing::warn!(
+                "MVFG frame generation: the depth pass to the motion grid could not be made ({why}); sized by the depth, \
+                 as with CLANCY_MVFG_MOTION_GRID=0"
+            );
+            None
+        }
+    }
+}
+
+/// Whether the depth can be taken to the motion grid: MVFG's passes made, the depth pass among them. Makes them if
+/// they are not yet (as the first context does).
+pub(crate) fn depth_pass_ready() -> bool {
+    crate::host::host().is_some_and(|host| shared(&host.device).is_ok_and(|s| s.scale.is_some()))
+}
+
+/// Whether a frame's depth of `depth_size` is taken to the motion grid `grid` first: where they differ, which needs
+/// the depth pass (`ready`); Err if it is needed and missing.
+fn scales_depth(depth_size: [u32; 2], grid: [u32; 2], ready: bool) -> Result<bool, String> {
+    match (depth_size != grid, ready) {
+        (false, _) => Ok(false),
+        (true, true) => Ok(true),
+        (true, false) => Err(format!(
+            "the depth ({}x{}) is not at the motion grid ({}x{}) and there is no depth pass",
+            depth_size[0], depth_size[1], grid[0], grid[1]
+        )),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_missing_depth_pass_is_left_out_alone() {
+    assert_eq!(optional_pass(Ok(7)), Some(7));
+    assert_eq!(optional_pass::<u32>(Err("no pipeline".into())), None);
+    // Without the pass only a depth already at the grid is taken.
+    assert_eq!(scales_depth([1920, 1080], [1920, 1080], false), Ok(false));
+    assert_eq!(scales_depth([1280, 720], [1920, 1080], true), Ok(true));
+    assert!(scales_depth([1280, 720], [1920, 1080], false).unwrap_err().contains("no depth pass"));
 }
 
 const fn ranges(srvs: u32, uavs: u32) -> [D3D12_DESCRIPTOR_RANGE; 2] {
@@ -241,8 +304,6 @@ fn scale_depth_table_covers_only_the_two_written_views() {
 
 impl Shared {
     fn new(device: &ID3D12Device) -> Result<Shared, String> {
-        let depth_root = crate::host::root_signature_from_params(device, &depth_params())
-            .map_err(|e| format!("its depth root signature ({e})"))?;
         let params = root_params(&FRAME_RANGES, CONSTANTS);
         let sampler = D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -287,25 +348,21 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let (source, signature) = if pass == SCALE_DEPTH {
-                (SCALE_DEPTH_SOURCE.to_owned(), &depth_root)
-            } else {
-                (format!("#define PASS {pass}\n{SOURCE}"), &root)
-            };
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
-            // SAFETY: the description points at the live code and root signature through the call.
-            let pso = unsafe {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(signature),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                })
-            }
-            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            pipelines.push(pso);
+            pipelines.push(pipeline(device, &format!("#define PASS {pass}\n{SOURCE}"), &root, pass)?);
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        let scale = optional_pass(
+            crate::host::root_signature_from_params(device, &depth_params())
+                .map_err(|e| format!("its depth root signature ({e})"))
+                .and_then(|depth_root| {
+                    let pso = pipeline(device, SCALE_DEPTH_SOURCE, &depth_root, SCALE_DEPTH)?;
+                    Ok((depth_root, pso))
+                }),
+        );
+        tracing::info!(
+            ms = started.elapsed().as_millis() as u64,
+            depth_pass = scale.is_some(),
+            "MVFG frame generation: {PASSES} passes compiled"
+        );
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -314,7 +371,7 @@ impl Shared {
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 root,
-                depth_root,
+                scale,
                 pipelines,
                 next: AtomicU32::new(0),
             })
@@ -652,8 +709,13 @@ impl Context {
 
     /// Estimated card memory in bytes, including the optional R32_FLOAT texture once allocated.
     pub(crate) fn memory(&self) -> u64 {
+        self.base_memory + if self.scaled_depth.get().is_some() { self.scaled_depth_bytes() } else { 0 }
+    }
+
+    /// The bytes of the depth at the motion grid (R32_FLOAT), once made.
+    fn scaled_depth_bytes(&self) -> u64 {
         let [w, h] = self.render;
-        self.base_memory + if self.scaled_depth.get().is_some() { 4 * u64::from(w) * u64::from(h) } else { 0 }
+        4 * u64::from(w) * u64::from(h)
     }
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
@@ -678,11 +740,14 @@ impl Context {
         if count == 0 {
             return Ok(None);
         }
-        let scale_depth = f.depth_size != f.render;
+        let scale_depth = scales_depth(f.depth_size, f.render, shared.scale.is_some())?;
         let depth = if scale_depth {
             scaled_depth(&self.scaled_depth, || {
                 let desc = texture_desc(self.render, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-                make_resource(&desc, HISTORY_REST, "the depth at motion resolution")
+                let made = make_resource(&desc, HISTORY_REST, "the depth at motion resolution")?;
+                // Counted with the frame generation's memory, as its context's is (`crate::dlssfg`).
+                crate::sessionwatch::grew(crate::sessionwatch::Made::FrameGeneration, self.scaled_depth_bytes());
+                Ok(made)
             })?
         } else {
             f.depth
@@ -806,7 +871,7 @@ impl Context {
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
-            if scale_depth {
+            if let (true, Some((depth_root, depth_pass))) = (scale_depth, &shared.scale) {
                 let slot = TABLES * TABLE + first % TABLES * DEPTH_TABLE;
                 let [input, output] = DEPTH_RANGES;
                 srv(f.depth, format_of(f.depth), cpu_at(slot, input.OffsetInDescriptorsFromTableStart));
@@ -814,8 +879,8 @@ impl Context {
                 let sizes = [f.render, f.depth_size];
                 let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 list.ResourceBarrier(&[transition(depth, HISTORY_REST, write)]);
-                list.SetComputeRootSignature(&shared.depth_root);
-                list.SetPipelineState(&shared.pipelines[SCALE_DEPTH]);
+                list.SetComputeRootSignature(depth_root);
+                list.SetPipelineState(depth_pass);
                 list.SetComputeRoot32BitConstants(0, DEPTH_CONSTANTS, sizes.as_ptr().cast(), 0);
                 list.SetComputeRootDescriptorTable(1, gpu_at(slot));
                 let (x, y) = groups(f.render);
