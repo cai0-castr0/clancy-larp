@@ -71,12 +71,14 @@ pub(crate) fn on_unless_off(name: &str, value: Option<&std::ffi::OsStr>) -> bool
 }
 
 /// How a new translation is written (`CLANCY_SHADER_CACHE_FAST_WRITE`, read once): by default
-/// published without flushing the disk, ended with a checksum its reads check
-/// ([`Durability::Checked`]); with the switch off, flushed to the disk before it is published,
-/// one flush per translation on the thread that made it, as before ([`Durability::SyncEach`]).
+/// flushed to the disk before it is published, one flush per translation on the thread that
+/// made it ([`Durability::SyncEach`]); with the switch on, published without flushing the disk,
+/// ended with a checksum its reads check ([`Durability::Checked`]). Off by default: on an NVMe
+/// drive two cold starts each way (8,569 translations) took 108 and 73 s with it against 94 and
+/// 68 s without, so the flush is not what a cold start waits for there.
 fn durability() -> Durability {
     const NAME: &str = "CLANCY_SHADER_CACHE_FAST_WRITE";
-    let fast = on_unless_off(NAME, std::env::var_os(NAME).as_deref());
+    let fast = clancy_core::switch::on(NAME);
     tracing::info!(
         fast,
         "shader cache: new translations {} (CLANCY_SHADER_CACHE_FAST_WRITE)",
