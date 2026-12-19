@@ -1238,8 +1238,8 @@ fn retire_at() -> Option<u64> {
 /// (`crate::descriptor::stage::list_watermark`) had not run yet: such a list
 /// may name it and be submitted later, out of the order of submissions. Moved
 /// to [`RETIRED`] by [`bury`] once no such list is live. With each, the bytes
-/// it was counted at ([`HELD_FOR_LISTS`]).
-static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, u64, Retired)>> =
+/// it was counted at ([`HELD_FOR_LISTS`]) and its kind ([`HELD_BY_KIND`]).
+static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, u64, Retiring, Retired)>> =
     Mutex::new(std::collections::VecDeque::new());
 
 /// What [`retire_as`] lets go of, for the hold of heaps
@@ -1277,6 +1277,34 @@ impl Retiring {
     pub(crate) const fn held_by_heaps_hold(self) -> bool {
         !matches!(self, Retiring::Other)
     }
+
+    /// Every kind, in [`HELD_BY_KIND`]'s order, with its name in the card memory summary.
+    pub(crate) const ALL: [(Retiring, &'static str); RETIRING_KINDS] = [
+        (Retiring::Other, "other"),
+        (Retiring::PlacedTexture, "textures"),
+        (Retiring::PlacedHeap, "alias heaps"),
+        (Retiring::CopyHeap, "copies"),
+        (Retiring::RtStructure, "rt structures"),
+        (Retiring::RtPrebuilt, "rt prebuilt"),
+    ];
+}
+
+/// How many [`Retiring`] kinds there are.
+pub(crate) const RETIRING_KINDS: usize = 6;
+
+/// The bytes waiting in [`RETIRED_LISTS`] now by [`Retiring`] kind (its `as usize`), and
+/// the same at the moment [`HELD_FOR_LISTS`]'s peak was last raised: which memory a list
+/// kept live holds back (an 8 GB card's summary had 978 MB waiting at once, in the minutes
+/// its use stood 900-1,200 MB past its budget). Diagnostics only: nothing goes by them.
+static HELD_BY_KIND: [std::sync::atomic::AtomicU64; RETIRING_KINDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; RETIRING_KINDS];
+static HELD_PEAK_BY_KIND: [std::sync::atomic::AtomicU64; RETIRING_KINDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; RETIRING_KINDS];
+
+/// [`HELD_BY_KIND`] and [`HELD_PEAK_BY_KIND`]: bytes waiting for live lists now by kind,
+/// and by kind at the last peak.
+pub(crate) fn held_for_lists_by_kind() -> [[u64; RETIRING_KINDS]; 2] {
+    [&HELD_BY_KIND, &HELD_PEAK_BY_KIND].map(|a| std::array::from_fn(|i| a[i].load(Ordering::Relaxed)))
 }
 
 /// Whether an object of `kind` waits for every list live now: with the
@@ -1330,8 +1358,14 @@ pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
             HELD_FOR_LISTS[HELD_TOTAL_N].fetch_add(1, Ordering::Relaxed);
             if bytes != 0 {
                 HELD_FOR_LISTS[HELD_TOTAL_BYTES].fetch_add(bytes, Ordering::Relaxed);
+                HELD_BY_KIND[kind as usize].fetch_add(bytes, Ordering::Relaxed);
                 let now = HELD_FOR_LISTS[HELD_BYTES].fetch_add(bytes, Ordering::Relaxed) + bytes;
                 let before = HELD_FOR_LISTS[HELD_PEAK].fetch_max(now, Ordering::Relaxed);
+                if now > before {
+                    for (peak, held) in HELD_PEAK_BY_KIND.iter().zip(&HELD_BY_KIND) {
+                        peak.store(held.load(Ordering::Relaxed), Ordering::Relaxed);
+                    }
+                }
                 if now > HELD_WARN_BYTES && before <= HELD_WARN_BYTES {
                     tracing::warn!(
                         held_mb = now >> 20,
@@ -1344,7 +1378,7 @@ pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
             RETIRED_LISTS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push_back((stamp, bytes, Retired(Box::new(object))));
+                .push_back((stamp, bytes, kind, Retired(Box::new(object))));
             return;
         }
     }
@@ -1466,9 +1500,12 @@ fn bury(finished: u64) {
             let at = retire_at().unwrap_or(STARTED.load(Ordering::Acquire) + 1);
             let (mut n, mut bytes) = (0u64, 0u64);
             while lists.front().is_some_and(|(stamp, ..)| *stamp < oldest) {
-                if let Some((_, b, object)) = lists.pop_front() {
+                if let Some((_, b, kind, object)) = lists.pop_front() {
                     n += 1;
                     bytes += b;
+                    if b != 0 {
+                        HELD_BY_KIND[kind as usize].fetch_sub(b, Ordering::Relaxed);
+                    }
                     promoted.push((at, object));
                 }
             }
@@ -22250,7 +22287,7 @@ mod retired_lock_order_tests {
                 RETIRED_LISTS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push_back((0, 0, Retired(Box::new(0u8))));
+                    .push_back((0, 0, Retiring::Other, Retired(Box::new(0u8))));
                 bury(u64::MAX);
             }
             stop.store(true, Ordering::Relaxed);
@@ -22279,7 +22316,7 @@ mod retired_lock_order_tests {
         for (i, c) in counts.iter().enumerate() {
             let object = Counted(c.clone());
             match i % 4 {
-                0 => RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push_back((0, 0, Retired(Box::new(object)))),
+                0 => RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push_back((0, 0, Retiring::Other, Retired(Box::new(object)))),
                 1 => RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((i as u64, Retired(Box::new(object)))),
                 2 => RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).push((i as u64, 0, Box::new(object))),
                 _ => retire(object),
