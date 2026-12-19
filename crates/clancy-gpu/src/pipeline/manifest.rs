@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 175] = [
+const RUNTIME_ONLY: [&str; 176] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -437,9 +437,11 @@ const RUNTIME_ONLY: [&str; 175] = [
     // plays a small card on a larger one (`crate::cardmem`): how much card
     // memory is used, not how a pipeline is made.
     "CLANCY_CARD_BUDGET_FOLLOW",
-    // How the alias pool's members are packed in its heaps (`crate::poolheap`):
+    // How the alias pool's members are packed in its heaps (`crate::poolheap`) and the
+    // size of the chunks streamed geometry's buffers get memory in (`crate::pieces`):
     // where resources lie in card memory, not how a pipeline is made.
     "CLANCY_ALIAS_PACK_BEST",
+    "CLANCY_GEOMETRY_CHUNK_MB",
     // How many pipelines the driver compiles at once (`super::blobs`):
     // when one is made, not how it is described.
     "CLANCY_COMPILE_LANES",

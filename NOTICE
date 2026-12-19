@@ -692,6 +692,12 @@ code came from:
   crates/clancy-gpu/src/shader_replace.rs). vodka-rdna
   (https://github.com/VGLALALA/vodka-rdna, by VGLALALA), commit 14e5066, the
   same fix for AMD cards, was read; no code taken from it.
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  1.11: from commit a9d7e41 by skuzadev, streamed geometry's reserved buffers
+  given their memory in chunks of 2 MiB rather than 4 on a card short of
+  memory, here behind a switch, off unless set (crates/clancy-gpu/src/pieces.rs
+  chunk, CLANCY_GEOMETRY_CHUNK_MB; its 8 MiB heaps and its fullest-first
+  placement were not taken). The commit keeps the original author line.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
