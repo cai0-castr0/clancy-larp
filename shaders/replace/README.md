@@ -30,7 +30,7 @@ the descriptor heap layout.
 
 ## Ray query hits
 
-Read a committed hit's instance, geometry, primitive, triangle face or barycentrics only inside `[branch] if (<the query's CommittedStatus() == COMMITTED_TRIANGLE_HIT>)`, with the miss's value (zero, or what the program had at the walk's start) set before it: D3D12 leaves those reads undefined on a miss, and a card may remove the device on one. `CommittedStatus()` and `CommittedRayT()` are defined on a miss; candidate reads only after a `Proceed()` that returned true. `shaders/replace-unguarded` keeps the sources from before thirteen replacements were guarded so, for `CLANCY_RT_HIT_GUARD=0` (its README).
+Read a committed hit's instance, geometry, primitive, triangle face or barycentrics only inside `[branch] if (<the query's CommittedStatus() == COMMITTED_TRIANGLE_HIT>)`, with the miss's value (zero, or what the program had at the walk's start) set before it: D3D12 leaves those reads undefined on a miss, and a card may remove the device on one. `CommittedStatus()` and `CommittedRayT()` are defined on a miss; candidate reads only after a `Proceed()` that returned true (`apps/clancy/tests/shader_sources.rs` checks every source for a hit read with no hit test around it). `shaders/replace-unguarded` keeps the sources from before thirteen replacements were guarded so, for `CLANCY_RT_HIT_GUARD=0` (its README).
 
 ## The one rule: you replace the code, not the interface
 

@@ -10,6 +10,7 @@ The build (`apps/clancy/build.rs`) compiles each one, with the includes of `shad
 `CLANCY_RT_HIT_GUARD=0` uses them in place of the guarded builds (`crates/clancy-gpu/src/shader_replace.rs`);
 the default uses the guarded ones on every card.
 
-They are kept as they were: a change to a replacement goes to its source in `shaders/replace`. A file here
-whose replacement changes in a way it does not follow is to be taken out, and with it the switch's effect on
-that program.
+They are kept as they were: a change to a replacement goes to its source in `shaders/replace`, and the
+same change to its copy here, or the copy is taken out (and with it the switch's effect on that program; the
+build then deletes its compiled copies). `apps/clancy/tests/shader_sources.rs` fails while a copy and its
+replacement differ in anything but the guard.

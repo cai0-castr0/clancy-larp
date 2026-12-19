@@ -363,6 +363,21 @@ fn replacements() {
             jobs.push((path.as_path(), to, profile, heap_size, "-O3", Some(sources.as_path())));
         }
     }
+    // An unguarded build whose source left `shaders/replace-unguarded` goes too: the loader
+    // would take it as its program's variant for `CLANCY_RT_HIT_GUARD=0`.
+    for dir in [out.join("unguarded"), out.join("unguarded").join("heap-2097152")] {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let built = entry.path();
+            let Some(stem) = built.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".dxil")) else {
+                continue;
+            };
+            if !unguarded_sources.join(format!("{stem}.hlsl")).is_file()
+                && let Err(e) = std::fs::remove_file(&built)
+            {
+                failed.push(format!("{}: {e}", built.display()));
+            }
+        }
+    }
     if !jobs.is_empty() {
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
