@@ -101,6 +101,11 @@ pub(crate) struct Pending {
     /// A draw or dispatch with it was dropped as it will never have a host
     /// pipeline, and that was looked at ([`said_unmade`]).
     unmade_said: AtomicBool,
+    /// When its making began ([`now_us`]; 0: not yet), and the driver's
+    /// creation call in it (`super::blobs::last_driver_call`): what a long
+    /// wait for it says ([`wait_for`]).
+    began_us: AtomicU64,
+    driver: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -159,6 +164,8 @@ impl Pending {
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
             unmade_said: AtomicBool::new(false),
+            began_us: AtomicU64::new(0),
+            driver: AtomicU64::new(0),
         }
     }
 
@@ -185,6 +192,8 @@ impl Pending {
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
             unmade_said: AtomicBool::new(false),
+            began_us: AtomicU64::new(0),
+            driver: AtomicU64::new(0),
         }
     }
 
@@ -207,6 +216,12 @@ impl Pending {
     /// with the pipeline never answered, and every thread that waited for
     /// it (a title thread at a draw among them) waited for good.
     fn make(&self) {
+        if self.made.get().is_none() {
+            self.began_us.store(now_us(), Ordering::Relaxed);
+            // A making again does not show the call of the one before.
+            self.driver.store(0, Ordering::Relaxed);
+            super::blobs::last_driver_call();
+        }
         self.guarded(|| self.make_unguarded());
     }
 
@@ -261,17 +276,22 @@ impl Pending {
             return;
         }
         let _key = super::blobs::pipeline_key_while(&self.key);
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
+        let host = || {
+            let made = match &self.base {
+                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                Some(base) => {
+                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    if let Some(p) = &made {
+                        tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                        #[cfg(feature = "diagnostics")]
+                        crate::draw::quad_variant_made(p.quad_stage);
+                    }
+                    made
                 }
-                made
-            }
+            };
+            // Before it is answered, so a waiter woken by the answer finds it.
+            self.driver.store(super::blobs::last_driver_call(), Ordering::Relaxed);
+            made
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
@@ -1496,6 +1516,40 @@ fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 
+/// [`BLOCKED_US`] and the pipelines created so far ([`made_so_far`]): the
+/// metrics line's and the hitch line's part of a frame.
+pub(crate) fn waited_and_made() -> (u64, u64) {
+    (BLOCKED_US.load(Ordering::Relaxed), made_so_far())
+}
+
+/// Microseconds since the first call, plus one (0 stands for "not yet" in
+/// [`Pending::began_us`]).
+fn now_us() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// What a wait for `p` that began at `wait_began_us` ([`now_us`]) says of
+/// its making: how long its maker had been at it when the wait began
+/// (negative: it began after), how long the making took until `now`, and
+/// the driver's creation call (`load` from the blob, `make` without one,
+/// `none` before or without one) with its time. 0 for times not known.
+fn making_of(began_us: u64, wait_began_us: u64, now: u64, driver: u64) -> (f64, f64, &'static str, f64) {
+    let ms = |us: u64| us as f64 / 1e3;
+    let (before, making) = if began_us == 0 {
+        (0.0, 0.0)
+    } else {
+        let before = if began_us <= wait_began_us { ms(wait_began_us - began_us) } else { -ms(began_us - wait_began_us) };
+        (before, ms(now.saturating_sub(began_us)))
+    };
+    let call = match driver & 3 {
+        1 => "load",
+        2 => "make",
+        _ => "none",
+    };
+    (before, making, call, ms(driver >> 2))
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -1531,6 +1585,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    // The queue then: the pipelines asked for and not made yet, those being
+    // made among them.
+    let (began_us, being_made_then) = (now_us(), waiting());
     let here = claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
@@ -1566,9 +1623,18 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if nth <= 16 || nth.is_power_of_two() {
             let (from_blob, compiled) = super::blobs::in_play_counts();
+            // Its own making: the in-play counts below are only the title
+            // threads' creations, not a worker's.
+            let (maker_began_ms_before, making_ms, driver_call, driver_ms) =
+                making_of(p.began_us.load(Ordering::Relaxed), began_us, now_us(), p.driver.load(Ordering::Relaxed));
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
+                maker_began_ms_before = format_args!("{maker_began_ms_before:.1}"),
+                making_ms = format_args!("{making_ms:.1}"),
+                driver_call,
+                driver_ms = format_args!("{driver_ms:.1}"),
+                being_made_then,
                 compute = p.computes(),
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
@@ -5667,6 +5733,17 @@ mod tests {
         assert!(long_in_play(Duration::from_secs(5), false));
         assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
         assert!(!long_in_play(Duration::from_secs(5), true));
+    }
+
+    #[test]
+    fn a_long_wait_says_its_pipelines_making() {
+        // A worker that began 40 ms before the wait and loaded the blob in 12.5 ms,
+        // the wait ending 1,040 ms after the making began.
+        assert_eq!(making_of(1_000, 41_000, 1_041_000, (12_500 << 2) | 1), (40.0, 1040.0, "load", 12.5));
+        // Made by the waiting thread itself, begun 0.5 ms after the wait, compiled.
+        assert_eq!(making_of(41_500, 41_000, 241_500, (200_000 << 2) | 2), (-0.5, 200.0, "make", 200.0));
+        // Not begun (answered without a making) and no driver call.
+        assert_eq!(making_of(0, 41_000, 90_000, 0), (0.0, 0.0, "none", 0.0));
     }
 
     #[test]

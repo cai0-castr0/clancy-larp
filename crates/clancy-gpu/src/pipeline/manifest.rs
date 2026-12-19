@@ -1206,7 +1206,7 @@ mod tests {
             .iter()
             .chain(clancy_shader::LATER_SWITCHES)
             .copied()
-            .chain(["CLANCY_SHADER_REPLACE", "CLANCY_PIPELINE_BLOBS", "CLANCY_RT_WALK_REPLACE"]);
+            .chain(["CLANCY_SHADER_REPLACE", "CLANCY_PIPELINE_BLOBS", "CLANCY_RT_WALK_REPLACE", "CLANCY_RT_HIT_GUARD"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
