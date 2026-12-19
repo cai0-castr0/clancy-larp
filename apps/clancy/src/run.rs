@@ -1068,14 +1068,29 @@ mod prompt_style_tests {
 /// environment does not set (or sets blank) is set from it, each budget the command line
 /// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    let Ok(cfg) = clancy_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = clancy_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
-    let settings = storage.with_file_name("settings.ini");
+    let settings = clancy_core::Config::load().ok().and_then(|cfg| {
+        let title_dir = exe.parent().unwrap_or(Path::new("."));
+        let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+        let title = clancy_hle::runtime::Title::from_manifest(&manifest);
+        let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id)).ok()?;
+        Some(storage.with_file_name("settings.ini"))
+    });
+    // The window's display mode, from the first place that says one (the variable, the old
+    // variable, the menu's row, the settings file's old option, read once):
+    // `clancy_hle::settings::display_mode_at_start`.
+    if let Some((mode, by_menu)) = clancy_hle::settings::display_mode_at_start(settings.as_deref()).variable() {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var("CLANCY_DISPLAY_MODE", mode) };
+        if by_menu {
+            clancy_hle::settings::set_by_menu("CLANCY_DISPLAY_MODE");
+            println!("settings       menu: CLANCY_DISPLAY_MODE={mode}");
+        } else {
+            println!("display mode   CLANCY_DISPLAY_MODE={mode}, from CLANCY_BORDERLESS");
+        }
+    }
+    let Some(settings) = settings else { return (stream, card) };
     let value = clancy_hle::settings::menu_reader(&settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("output", "CLANCY_HDR", |v| (v == "1").then_some("1")),
         ("controls", "CLANCY_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
@@ -1134,7 +1149,6 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("advisor", "CLANCY_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "CLANCY_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "CLANCY_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
         ("panel_corner", "CLANCY_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),

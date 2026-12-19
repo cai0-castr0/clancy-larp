@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 173] = [
+const RUNTIME_ONLY: [&str; 174] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_PHONE_PHOTOS",
@@ -231,7 +231,8 @@ const RUNTIME_ONLY: [&str; 173] = [
     // The settings menu's start options, which `clancy run` sets from the
     // menu's file: the performance panel and its look (`crate::overlay`), the
     // advisor, the picture's stretch (`crate::planes`), the window's display
-    // mode (which Alt+Enter keeps for the next start), and the DualSense and
+    // mode (which Alt+Enter keeps for the next start; `CLANCY_BORDERLESS` is its
+    // older synonym), and the DualSense and
     // haptics options (`clancy_hle`'s input module). The overlay and the
     // planes make their own pipelines on the device, apart from the title's
     // and their blobs. In the identity, changing any of them in the menu
@@ -247,6 +248,7 @@ const RUNTIME_ONLY: [&str; 173] = [
     "CLANCY_NO_ADVISOR",
     "CLANCY_STRETCH",
     "CLANCY_DISPLAY_MODE",
+    "CLANCY_BORDERLESS",
     "CLANCY_DS_TRIGGERS",
     "CLANCY_DS_TRIGGER_STRENGTH",
     "CLANCY_DS_LIGHTBAR",
@@ -1114,7 +1116,7 @@ mod tests {
             "CLANCY_TITLE_MEMORY", "CLANCY_SKIP_INTRO", "CLANCY_SKIP_BINK", "CLANCY_PERF_OVERLAY",
             "CLANCY_PANEL_SCALE", "CLANCY_PANEL_CORNER", "CLANCY_PANEL_OPACITY", "CLANCY_PANEL_COLOR",
             "CLANCY_PANEL_SMALL_DETAIL", "CLANCY_NO_ADVISOR", "CLANCY_STRETCH", "CLANCY_DISPLAY_MODE",
-            "CLANCY_DS_TRIGGERS", "CLANCY_DS_TRIGGER_STRENGTH", "CLANCY_DS_LIGHTBAR",
+            "CLANCY_BORDERLESS", "CLANCY_DS_TRIGGERS", "CLANCY_DS_TRIGGER_STRENGTH", "CLANCY_DS_LIGHTBAR",
             "CLANCY_DS_HAPTICS", "CLANCY_HAPTICS_GAIN_DB",
         ];
         for key in kept {
