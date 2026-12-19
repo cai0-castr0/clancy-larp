@@ -814,6 +814,23 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+/// Set when the commit guard pauses retention ([`refresh_drawn_commit_guard`]),
+/// and again at each of the progress thread's 30-second samples that finds
+/// the headroom still low ([`low_sample_releases_code`]): the progress
+/// thread then lets go of the translations' host code
+/// (`super::release_code`), what was had again since too. Not done where
+/// the pause is seen, which can be the title's thread or a worker making a
+/// pipeline. Relaxed: a request only, it publishes no data.
+static CODE_RELEASE_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the progress thread's 30-second commit sample, with `headroom`
+/// bytes left to commit, asks for the translations' code to be let go: with
+/// the drawn pipelines kept (`keep_drawn`, the guard's own condition) and the
+/// headroom under the guard's floor. The guard, once paused, stays paused;
+/// this asks again only while the headroom is low.
+fn low_sample_releases_code(keep_drawn: bool, headroom: u64) -> bool {
+    keep_drawn && drawn_commit_headroom_low(headroom)
+}
 
 /// On unless asked off (`0`, `off`, `false`, `no`), as upstream has it:
 /// measured here on 06/12 (an 18-minute session against a 15-minute one
@@ -863,6 +880,7 @@ fn refresh_drawn_commit_guard() {
         && drawn_commit_headroom_low(commit.headroom())
     {
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+        CODE_RELEASE_ASKED.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 used_mib = commit.used >> 20,
@@ -2613,10 +2631,15 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                    if low_sample_releases_code(keep_drawn_pipelines_enabled(), commit.headroom()) {
                         refresh_drawn_commit_guard();
+                        CODE_RELEASE_ASKED.store(true, Ordering::Relaxed);
                     }
                 }
+            }
+            // The pause seen here or by a pipeline's maker ([`CODE_RELEASE_ASKED`]).
+            if CODE_RELEASE_ASKED.swap(false, Ordering::Relaxed) {
+                super::release_code("Windows commit headroom under 4 GiB");
             }
             if let Some((since, from)) = background
                 && WAITING.load(Ordering::Relaxed) == 0
@@ -2629,6 +2652,8 @@ fn progress() {
                     "pipelines: the rest is made, in the background since the title got its input \
                      (CLANCY_PIPELINE_HOLD=drawn)"
                 );
+                // The start's translations' code is read again only by a pipeline made later.
+                super::release_code("the pipelines queued at the start are made");
             }
             let waiting = counted.load(Ordering::Relaxed);
             let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
@@ -2732,6 +2757,11 @@ fn progress() {
                     }
                     if preload_asked(std::env::var("CLANCY_PRELOAD").ok().as_deref()) {
                         preload_done(made);
+                    }
+                    // The start's translations' code is read again only by a pipeline made later.
+                    // After a `drawn` hold the rest is still made: let go once it is (above).
+                    if !drawn {
+                        super::release_code("the pipelines queued at the start are made");
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -3721,6 +3751,7 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         let (from_blob, compiled) = super::blobs::in_play_counts();
+        let (code_again, code_refused, code_again_ms, code_again_longest_ms) = super::code_again();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -3753,6 +3784,10 @@ fn say_drained() {
             translating_s = super::TRANSLATION_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
             waiting_for_translations_s =
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
+            code_translated_again = code_again,
+            code_translated_again_ms = format_args!("{code_again_ms:.1}"),
+            code_translated_again_longest_ms = format_args!("{code_again_longest_ms:.2}"),
+            code_refused = code_refused,
             "host pipelines: all made"
         );
     }
@@ -5671,6 +5706,17 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn a_low_commit_sample_lets_go_of_the_translations_code_only_under_the_guard() {
+        // Each 30-second sample under the floor asks again, so code had again since goes too.
+        assert!(low_sample_releases_code(true, DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
+        assert!(low_sample_releases_code(true, 0));
+        // Headroom back over the floor: the guard stays paused, nothing more is let go.
+        assert!(!low_sample_releases_code(true, DRAWN_LOW_COMMIT_HEADROOM_BYTES));
+        // Drawn pipelines not kept: no guard, no release by commit.
+        assert!(!low_sample_releases_code(false, 0));
     }
 
     #[test]
