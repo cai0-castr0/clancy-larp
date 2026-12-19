@@ -1560,6 +1560,12 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+/// The title's threads' time at pipelines being made (us) and the host
+/// pipelines created, since the start (`make::waited_and_made`).
+pub(crate) fn waited_and_made() -> (u64, u64) {
+    make::waited_and_made()
+}
+
 pub use make::configure_graphics_pipeline_residency;
 pub(crate) use make::{CardWaitFeed, SystemCommit, card_stall_feeds_until, card_wait_feeds, total_ram_gib};
 

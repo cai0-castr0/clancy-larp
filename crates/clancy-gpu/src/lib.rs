@@ -43,6 +43,7 @@ macro_rules! eprintln {
 mod ab;
 mod ahead;
 mod metrics;
+pub use metrics::note_aim;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
