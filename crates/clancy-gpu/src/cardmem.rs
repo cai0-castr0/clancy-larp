@@ -135,7 +135,8 @@ pub(crate) fn asked_in_menu() -> bool {
 /// ([`followed`]). A number of MB from 2 up (at most [`FOLLOW_MOST`]): that, and that many MB
 /// more off the named budget once the title's render phases are built (the world's load over),
 /// for a card whose own budget does not fall. `0` or unset: off. No pipeline or picture changes;
-/// without `--card-budget` it does nothing. Read once.
+/// without a card budget chosen (`--card-budget` or the settings menu's) it does nothing but say
+/// so once ([`follow_look`]). Read once.
 fn follow_asked() -> Option<u64> {
     static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -150,8 +151,8 @@ fn follow_asked() -> Option<u64> {
         };
         tracing::info!(
             fixed_mb = fixed >> 20,
-            "card memory: a budget named by --card-budget falls as the system's own budget does ({name}), and by \
-             the fixed MB once the world's load is over"
+            "card memory: a card budget chosen (--card-budget or the settings menu's) falls as the system's own \
+             budget does ({name}), and by the fixed MB once the world's load is over"
         );
         Some(fixed)
     })
@@ -167,7 +168,19 @@ static FOLLOW_SAID: AtomicU64 = AtomicU64::new(0);
 /// The named budget `asked` (0: none) as [`follow_asked`] has it at a look at which the system
 /// gave `system`: as named where the switch is off.
 fn follow_look(asked: u64, system: u64) -> u64 {
-    if asked == 0 || system == 0 {
+    if asked == 0 {
+        if follow_asked().is_some() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "card memory: CLANCY_CARD_BUDGET_FOLLOW ignored: no card budget was chosen (--card-budget, or \
+                     the settings menu's card budget), so there is none to follow the system's"
+                );
+            });
+        }
+        return asked;
+    }
+    if system == 0 {
         return asked;
     }
     let Some(fixed) = follow_asked() else { return asked };

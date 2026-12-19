@@ -1273,6 +1273,18 @@ pub(crate) enum Retiring {
 }
 
 impl Retiring {
+    /// Its place in [`HELD_BY_KIND`] and [`Retiring::ALL`]: a kind added has to be given one here.
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Retiring::Other => 0,
+            Retiring::PlacedTexture => 1,
+            Retiring::PlacedHeap => 2,
+            Retiring::CopyHeap => 3,
+            Retiring::RtStructure => 4,
+            Retiring::RtPrebuilt => 5,
+        }
+    }
+
     /// Whether the hold of heaps holds this kind.
     pub(crate) const fn held_by_heaps_hold(self) -> bool {
         !matches!(self, Retiring::Other)
@@ -1291,6 +1303,17 @@ impl Retiring {
 
 /// How many [`Retiring`] kinds there are.
 pub(crate) const RETIRING_KINDS: usize = 6;
+
+// Every kind of [`Retiring::ALL`] at its own index, and none past the counts' arrays: a kind
+// added to the enum without a place there, or a place past them, does not build.
+const _: () = {
+    let mut i = 0;
+    while i < RETIRING_KINDS {
+        assert!(Retiring::ALL[i].0.index() == i);
+        i += 1;
+    }
+    assert!(Retiring::RtPrebuilt.index() + 1 == RETIRING_KINDS);
+};
 
 /// The bytes waiting in [`RETIRED_LISTS`] now by [`Retiring`] kind (its `as usize`), and
 /// the same at the moment [`HELD_FOR_LISTS`]'s peak was last raised: which memory a list
@@ -1358,7 +1381,9 @@ pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
             HELD_FOR_LISTS[HELD_TOTAL_N].fetch_add(1, Ordering::Relaxed);
             if bytes != 0 {
                 HELD_FOR_LISTS[HELD_TOTAL_BYTES].fetch_add(bytes, Ordering::Relaxed);
-                HELD_BY_KIND[kind as usize].fetch_add(bytes, Ordering::Relaxed);
+                if let Some(held) = HELD_BY_KIND.get(kind.index()) {
+                    held.fetch_add(bytes, Ordering::Relaxed);
+                }
                 let now = HELD_FOR_LISTS[HELD_BYTES].fetch_add(bytes, Ordering::Relaxed) + bytes;
                 let before = HELD_FOR_LISTS[HELD_PEAK].fetch_max(now, Ordering::Relaxed);
                 if now > before {
@@ -1504,7 +1529,9 @@ fn bury(finished: u64) {
                     n += 1;
                     bytes += b;
                     if b != 0 {
-                        HELD_BY_KIND[kind as usize].fetch_sub(b, Ordering::Relaxed);
+                        if let Some(held) = HELD_BY_KIND.get(kind.index()) {
+                            held.fetch_sub(b, Ordering::Relaxed);
+                        }
                     }
                     promoted.push((at, object));
                 }
