@@ -619,6 +619,15 @@ code came from:
   3592426e3e9142d8 stopped at 4096 passes
   (shaders/replace/3592426e3e9142d8.compute.hlsl). The commits keep the
   original author line.
+- Darner (https://git.gtahub.st/TrustNo1/Darner), pull request #1151, commit
+  6b94e895 by Davetheshrew-git, GPL-3.0-or-later, in 1.11: the shader
+  translator's lane-condition table with the latest atom at the root, so a
+  block's condition under one more test is a node or two on top of it, the
+  old order kept for a program whose table is too large in the new one, and
+  a branch's known tests taken the earliest first whatever the table's order
+  (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
+  structure_wide, structure_in; emit/threading.rs decided). The commit keeps
+  the original author line.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
