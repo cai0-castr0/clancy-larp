@@ -20333,24 +20333,29 @@ pub fn set_borderless(on: bool) -> bool {
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     // The startup display mode (`CLANCY_DISPLAY_MODE`): borderless once, on the window's thread.
+    // It and the display-mode row's switches (`WM_APP_*`, [`set_borderless`]) win over the
+    // menu's borderless option as Alt+Enter does ([`asked_after_switch`]): an option left
+    // asking for the other mode would switch the window straight back.
     if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
+        if !borderless_now(hwnd as usize) {
+            switch_borderless(HWND(hwnd), "the start's display mode or the display-mode row");
         }
+        follow_the_window(hwnd as usize);
         return true;
     }
     // The menu's borderless option ([`ask_borderless`]): taken up on the window's own
     // thread, at any message of the window shown in (the option posts one).
     if hwnd as usize != 0 && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) && !SWITCHING.load(Ordering::Relaxed) {
         let asked = BORDERLESS_ASKED.load(Ordering::Relaxed);
-        if asked != 0 && (asked == 2) != BORDERLESS_NOW.load(Ordering::Relaxed) {
-            switch_borderless(HWND(hwnd));
+        if menu_asks_switch(asked, borderless_now(hwnd as usize)) {
+            switch_borderless(HWND(hwnd), "the menu's Borderless fullscreen option");
         }
     }
     if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            switch_borderless(HWND(hwnd));
+        if borderless_now(hwnd as usize) {
+            switch_borderless(HWND(hwnd), "the display-mode row");
         }
+        follow_the_window(hwnd as usize);
         return true;
     }
     if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
@@ -20396,19 +20401,44 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         // On the window's own thread and synchronous: the style and place
         // are changed and `WINDOWED` updated before it returns (only the
         // menu's and the start's switches are posted, as `WM_APP_*`).
-        switch_borderless(HWND(hwnd));
+        switch_borderless(HWND(hwnd), "Alt+Enter");
         // Alt+Enter wins over the menu's choice until the menu changes it again.
-        let now = BORDERLESS_NOW.load(Ordering::Relaxed);
-        if BORDERLESS_ASKED.load(Ordering::Relaxed) != 0 {
-            BORDERLESS_ASKED.store(if now { 2 } else { 1 }, Ordering::Relaxed);
-        }
+        follow_the_window(hwnd as usize);
         report_key_switch(ON_ALT_ENTER.get());
     }
     true
 }
 
-/// Whether the window shown in is borderless over its monitor now.
-static BORDERLESS_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether `hwnd` is borderless over its monitor now: [`WINDOWED`] keeps how it was before
+/// for that window alone, and nothing else says it, so the way back can never leave it said.
+fn borderless_now(hwnd: usize) -> bool {
+    WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.hwnd == hwnd)
+}
+
+/// Whether the menu's borderless option (`asked`, as [`BORDERLESS_ASKED`]) switches a window
+/// that is borderless (`now`) or not: only where it names the other mode.
+fn menu_asks_switch(asked: u8, now: bool) -> bool {
+    asked != 0 && (asked == 2) != now
+}
+
+/// The menu's borderless option after a switch it did not make left the window borderless
+/// (`now`) or not: one that names a mode names the window's, so [`menu_asks_switch`] does not
+/// switch it back; one that names nothing still names nothing.
+fn asked_after_switch(asked: u8, now: bool) -> u8 {
+    match (asked, now) {
+        (0, _) => 0,
+        (_, true) => 2,
+        (_, false) => 1,
+    }
+}
+
+/// [`asked_after_switch`] for `hwnd` as it is now.
+fn follow_the_window(hwnd: usize) {
+    let now = borderless_now(hwnd);
+    let asked = BORDERLESS_ASKED.load(Ordering::Relaxed);
+    BORDERLESS_ASKED.store(asked_after_switch(asked, now), Ordering::Relaxed);
+}
+
 /// What the menu asks: 0 nothing (the window stays as Alt+Enter leaves it), 1 a window
 /// with its frame, 2 borderless.
 static BORDERLESS_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -20428,7 +20458,11 @@ pub fn ask_borderless(on: Option<bool>) {
 
 /// The menu's line for the borderless option.
 pub fn borderless_status() -> String {
-    if BORDERLESS_NOW.load(Ordering::Relaxed) { "Borderless over the monitor.".to_owned() } else { "A window with its frame.".to_owned() }
+    if borderless_now(SHOWN_IN.load(Ordering::Acquire)) {
+        "Borderless over the monitor.".to_owned()
+    } else {
+        "A window with its frame.".to_owned()
+    }
 }
 
 /// Gives `switched` what the window is after the key's switch: borderless
@@ -20531,7 +20565,23 @@ impl Drop for Switched {
     }
 }
 
-fn switch_borderless(hwnd: HWND) {
+/// The switches of the window said in a run ([`switch_said`]).
+const SWITCHES_SAID: u32 = 24;
+
+/// Whether a switch of the window is said: the first [`SWITCHES_SAID`] of a run are (a
+/// switch is a player's act); a run that switches more often than that is said once, and
+/// that line is itself the finding.
+fn switch_said() -> bool {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed);
+    if n == SWITCHES_SAID {
+        tracing::warn!(said = SWITCHES_SAID, "window: switched between borderless and its frame more often than this; the rest not said");
+    }
+    n < SWITCHES_SAID
+}
+
+/// `why`: what asked for the switch, as said in the log.
+fn switch_borderless(hwnd: HWND, why: &'static str) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     SWITCHING.store(true, Ordering::Relaxed);
     let _done = Switched;
@@ -20550,7 +20600,9 @@ fn switch_borderless(hwnd: HWND) {
                 (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
             };
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
-            tracing::debug!("Alt+Enter: the window is back as it was");
+            if switch_said() {
+                tracing::info!(why, menu = BORDERLESS_ASKED.load(Ordering::Relaxed), "window: back with its frame, as it was");
+            }
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -20558,7 +20610,9 @@ fn switch_borderless(hwnd: HWND) {
         if GetWindowPlacement(hwnd, &mut placement).is_err()
             || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
         {
-            tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
+            if switch_said() {
+                tracing::warn!(why, "window: its place or its monitor is not known; it stays as it is");
+            }
             return;
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -20607,22 +20661,32 @@ fn switch_borderless(hwnd: HWND) {
         );
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement, topmost: avoid_direct_flip });
-        BORDERLESS_NOW.store(true, Ordering::Relaxed);
-        tracing::debug!(
-            left = m.left,
-            top = m.top,
-            width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
-        );
+        if switch_said() {
+            tracing::info!(
+                why,
+                menu = BORDERLESS_ASKED.load(Ordering::Relaxed),
+                left = m.left,
+                top = m.top,
+                width = m.right - m.left,
+                height = borderless_h,
+                topmost = avoid_direct_flip,
+                "window: borderless over its monitor"
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod alt_enter_tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
+    use super::{
+        WINDOWED, WINDOWPLACEMENT, Windowed, asked_after_switch, borderless_now, menu_asks_switch, report_key_switch,
+    };
+
+    /// The tests that set [`WINDOWED`] one at a time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
     static GIVEN: AtomicU8 = AtomicU8::new(0);
@@ -20644,6 +20708,7 @@ mod alt_enter_tests {
     /// switch that could not be made, and nothing is called without one.
     #[test]
     fn the_key_switch_reports_the_resulting_mode() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let switched: fn(bool) = record;
         // Windowed -> borderless succeeded: `WINDOWED` keeps how it was.
         set_windowed(Some(a_window_before()));
@@ -20666,6 +20731,96 @@ mod alt_enter_tests {
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
         assert_eq!(unregistered, 0);
+    }
+
+    /// Whether a window is borderless is read from how it was kept before, for that window
+    /// alone: the way back (nothing kept) leaves it framed, so the menu's option that asks
+    /// for a frame is not taken for one still to be made.
+    #[test]
+    fn the_window_is_borderless_only_while_how_it_was_is_kept() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        set_windowed(Some(a_window_before()));
+        let made = (borderless_now(1), borderless_now(2));
+        set_windowed(None);
+        let back = borderless_now(1);
+        assert_eq!(made, (true, false), "borderless for the window kept, not another");
+        assert!(!back, "framed again after the way back");
+    }
+
+    /// The menu's option switches only where it names the other mode, and a switch it did
+    /// not make (Alt+Enter, the start's display mode, the display-mode row) leaves it naming
+    /// the window's mode, or nothing if it named nothing.
+    #[test]
+    fn the_menu_switches_only_to_the_other_mode_and_follows_other_switches() {
+        for now in [false, true] {
+            assert!(!menu_asks_switch(0, now), "nothing asked");
+            assert_eq!(asked_after_switch(0, now), 0);
+            assert_eq!(asked_after_switch(1, now), if now { 2 } else { 1 });
+            assert_eq!(asked_after_switch(2, now), if now { 2 } else { 1 });
+        }
+        assert!(menu_asks_switch(1, true));
+        assert!(!menu_asks_switch(1, false));
+        assert!(menu_asks_switch(2, false));
+        assert!(!menu_asks_switch(2, true));
+    }
+
+    /// The window's thread as `alt_enter` takes these up, on a model window (borderless or
+    /// not): the menu's option `asked` set at the start, the start's display mode posted
+    /// (`start_borderless`), then `messages` other messages, with the menu's option set to
+    /// `later` before the first of them if given. The switches made and the window at the end.
+    fn run(asked: u8, start_borderless: bool, later: Option<u8>, messages: usize) -> (u32, bool, u8) {
+        let mut asked = asked;
+        let mut borderless = false;
+        let mut switches = 0;
+        // Before the posted switch: the window as it was made.
+        if menu_asks_switch(asked, borderless) {
+            borderless = !borderless;
+            switches += 1;
+        }
+        if start_borderless {
+            if !borderless {
+                borderless = true;
+                switches += 1;
+            }
+            asked = asked_after_switch(asked, borderless);
+        }
+        if let Some(later) = later {
+            asked = later;
+        }
+        for _ in 0..messages {
+            if menu_asks_switch(asked, borderless) {
+                borderless = !borderless;
+                switches += 1;
+            }
+        }
+        (switches, borderless, asked)
+    }
+
+    /// A menu's option saved as off with the start in borderless (or full screen) switched
+    /// the window back and forth at every message, the picture black between: now the start
+    /// wins once, and the option chosen later switches once, then never again.
+    #[test]
+    fn the_window_is_never_switched_back_and_forth() {
+        for asked in 0..=2 {
+            for start_borderless in [false, true] {
+                for later in [None, Some(0), Some(1), Some(2)] {
+                    let (switches, borderless, _) = run(asked, start_borderless, later, 200);
+                    let first = run(asked, start_borderless, None, 0).0;
+                    assert!(
+                        switches <= first + 1,
+                        "asked {asked}, start borderless {start_borderless}, later {later:?}: {switches} switches"
+                    );
+                    let expected = match later {
+                        Some(1) => false,
+                        Some(2) => true,
+                        _ => start_borderless || asked == 2,
+                    };
+                    assert_eq!(borderless, expected, "asked {asked}, start borderless {start_borderless}, later {later:?}");
+                }
+            }
+        }
+        // The case reported: the option saved as off, the start in borderless.
+        assert_eq!(run(1, true, None, 200), (1, true, 2));
     }
 }
 
