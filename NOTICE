@@ -677,6 +677,21 @@ code came from:
   dispatches run in parts of at most 65,535 groups in x, and the test that
   pins them (crates/clancy-gpu/src/indirect.rs OVER, over_tests). The
   commit keeps the original author line.
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  1.11: from commit d6710c4 by skuzadev (after pull request #3699 there by
+  Vados2343, with LiquidChrist's analysis and test on an RX 9070 XT), the
+  reads of a committed ray query hit's instance, geometry, primitive,
+  triangle face and barycentrics put behind a branch on the hit, the miss's
+  values set before it, at 38 places in 13 replacements (shaders/replace
+  02737aba304c298a, 306e8053bb5c7b83, 3592426e3e9142d8, 36f04a4ed0ad1d9b,
+  3adb6fc86da11a5b, 3d121c93c7f9a057, 9ac4b1d124bf5473, a1b20bc47e3c9597,
+  a74a0746279f960d, aeb93e0888250bd3, b58eb3ca6ee46427, be59cd593738e557,
+  f22a76fcb967ee59). The commit keeps the original author line. The
+  sources from before, kept for CLANCY_RT_HIT_GUARD=0, and that switch are
+  written here (shaders/replace-unguarded, apps/clancy/build.rs,
+  crates/clancy-gpu/src/shader_replace.rs). vodka-rdna
+  (https://github.com/VGLALALA/vodka-rdna, by VGLALALA), commit 14e5066, the
+  same fix for AMD cards, was read; no code taken from it.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
