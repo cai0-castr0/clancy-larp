@@ -666,7 +666,7 @@ pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
 /// 7 (1.9.6): the upscaler's sharpening at 0.5 and motion blur off on every card; on cards of
 /// 12 GB and more the anisotropic filtering at 16x, and on AMD's of them the sharper distant
 /// textures ([`wants_sharper_textures`]). 8: FSR 3.1 on RX 6000 cards of 8 GB and less
-/// ([`wants_fsr_31`]).
+/// ([`wants_fsr_31`]), and even frame pacing on the two lowest tiers, capped at 30.
 pub const RECO_VERSION: &str = "8";
 
 /// Whether the card has the memory for the Graphics page's two switches that cost some of
@@ -948,6 +948,11 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     if small {
         out.push(("frame_generation", "off".to_owned()));
     }
+    // A card that drops under its 30 FPS cap now and then: no short frame after a long one to
+    // catch up, which shows as judder (`CLANCY_EVEN_PACING`).
+    if tier <= Tier::Entry && rate == "30" {
+        out.push(("even_pacing", "on".to_owned()));
+    }
     if wants_fsr_31(hw) {
         out.push(("fsr_version", "3.1".to_owned()));
     }
@@ -1221,6 +1226,7 @@ mod tests {
             ("upscaler", "fsr balanced"),
             ("fsr_version", "3.1"),
             ("frame_rate", "30"),
+            ("even_pacing", "on"),
             ("texture_detail", "1 level down"),
             ("console", "series-s"),
             ("stream_budget", "default"),
@@ -1229,6 +1235,13 @@ mod tests {
         ] {
             assert_eq!(get(key), Some(want), "{key}");
         }
+    }
+
+    #[test]
+    fn even_pacing_is_suggested_on_the_two_lowest_tiers_only() {
+        let even = |gpu: &str, gb: f64| recommendation(&hw(gpu, gb, 1920, 1080, 60)).iter().any(|(k, v)| *k == "even_pacing" && v == "on");
+        assert!(even("AMD Radeon RX 6600", 7.98) && even("NVIDIA GeForce RTX 3060", 12.0) && even("AMD Radeon RX 6500 XT", 3.98));
+        assert!(!even("AMD Radeon RX 6700 XT", 11.98) && !even("AMD Radeon RX 7800 XT", 15.98));
     }
 
     /// The suggestion's sharpening at 0.5 and motion blur off, on every card.
@@ -1422,7 +1435,7 @@ mod tests {
         let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165));
         assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr quality", "60", "full", "series-x", "default", "20", "0.5", "on", "on"]);
         let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "1 level down", "series-s", "default", "default", "off", "0.5", "off", "newest"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "1 level down", "series-s", "default", "default", "off", "on", "0.5", "off", "newest"]);
         // 1.9: DLSS 3.7.20 on RTX 20 and 30 cards, HDR as Windows has it on the main monitor.
         let pick = |r: &[(&str, String)], k: &str| r.iter().find(|x| x.0 == k).map(|x| x.1.clone());
         assert_eq!(pick(&recommendation(&hw("NVIDIA GeForce RTX 3070", 8.0, 1920, 1080, 60)), "dlss_version").as_deref(), Some("3.7.20"));
@@ -1460,7 +1473,7 @@ mod tests {
         assert_eq!((r[0].1.as_str(), r[1].1.as_str()), ("monitor", "dlss balanced"));
         // 1366x768 is in no list: its own size (1.7.2), a 768-line output.
         let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr balanced", "30", "2 levels down", "series-s", "default", "default", "off", "0.5", "off"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr balanced", "30", "2 levels down", "series-s", "default", "default", "off", "on", "0.5", "off"]);
         // 2560x1600 (16:10) with an unknown card of 12 GB: the middle tier, Series X, the card's
         // own texture detail, the title's texture upgrades, frame generation left as chosen; the
         // sharpening, and the two texture switches of an AMD card of 12 GB.

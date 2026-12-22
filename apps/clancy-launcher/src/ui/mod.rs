@@ -794,12 +794,13 @@ impl App {
                     "fsr_version" => self.t("fsr_version"),
                     "hdr" => self.t("hdr"),
                     "pipelines_all" => self.t("all_pipes"),
+                    "even_pacing" => self.t("pacing"),
                     "sharpening" => self.t("sharpening"),
                     "anisotropy" => self.t("aniso"),
                     "amd_texture_distance" => self.t("tex_distance"),
                     _ => self.t("texture"),
                 };
-                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "anisotropy" | "amd_texture_distance") {
+                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "even_pacing" | "anisotropy" | "amd_texture_distance") {
                     let word = |v: &str| self.t(if v == "on" { "on" } else { "off" }).to_owned();
                     (word(&now), word(&want))
                 } else {
