@@ -665,8 +665,9 @@ pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
 /// the Light distances on the two lowest tiers, more texture upgrades only on the strongest.
 /// 7 (1.9.6): the upscaler's sharpening at 0.5 and motion blur off on every card; on cards of
 /// 12 GB and more the anisotropic filtering at 16x, and on AMD's of them the sharper distant
-/// textures ([`wants_sharper_textures`]).
-pub const RECO_VERSION: &str = "7";
+/// textures ([`wants_sharper_textures`]). 8: FSR 3.1 on RX 6000 cards of 8 GB and less
+/// ([`wants_fsr_31`]), and even frame pacing on the two lowest tiers, capped at 30.
+pub const RECO_VERSION: &str = "8";
 
 /// Whether the card has the memory for the Graphics page's two switches that cost some of
 /// its time (about 3 to 5% each on an RX 7800 XT at 1440p): 12 GB or more (as Windows counts
@@ -687,6 +688,19 @@ fn sharper_textures(hw: &Hardware) -> Vec<(&'static str, String)> {
         out.push(("amd_texture_distance", "on".to_owned()));
     }
     out
+}
+
+/// Whether FSR 3.1 suits the card better than FSR 4: an RX 6000 (RDNA 2) of under 9 GB, an
+/// RX 6600 for one. The layer asks FSR 4 of every RX 6000, which runs its network without
+/// matrix units: about 5 ms a frame more than FSR 3.1 already on an RX 7800 XT (PERF_PLAN.md),
+/// and more of the card's memory on 8 GB ones (#987). FSR 4 is the sharper of the two.
+fn wants_fsr_31(hw: &Hardware) -> bool {
+    let g = hw.gpu.to_ascii_uppercase();
+    let rx_6000 = g.split("RX").skip(1).any(|rest| {
+        let digits: String = rest.trim_start().chars().take_while(char::is_ascii_digit).collect();
+        digits.len() == 4 && digits.starts_with('6')
+    });
+    rx_6000 && hw.vram_gb > 0.0 && hw.vram_gb < 9.0
 }
 
 /// Whether the card has too little memory to hold every known pipeline from the start
@@ -828,6 +842,10 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
     if profile == Profile::High {
         ours.extend(sharper_textures(hw));
     }
+    // The two profiles that go for frames rather than for the picture.
+    if matches!(profile, Profile::Light | Profile::Balanced) && wants_fsr_31(hw) {
+        ours.push(("fsr_version", "3.1".to_owned()));
+    }
     let (render, grass, textures, people) = match profile {
         Profile::Light => ("0.75", "0.5", "0.75", "50%"),
         Profile::Balanced => ("1", "1", "1", "100%"),
@@ -929,6 +947,14 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     ];
     if small {
         out.push(("frame_generation", "off".to_owned()));
+    }
+    // A card that drops under its 30 FPS cap now and then: no short frame after a long one to
+    // catch up, which shows as judder (`CLANCY_EVEN_PACING`).
+    if tier <= Tier::Entry && rate == "30" {
+        out.push(("even_pacing", "on".to_owned()));
+    }
+    if wants_fsr_31(hw) {
+        out.push(("fsr_version", "3.1".to_owned()));
     }
     // The upscaler's sharpening a little stronger than its default, on every card.
     out.push(("sharpening", "0.5".to_owned()));
@@ -1164,6 +1190,60 @@ mod tests {
         }
     }
 
+    /// FSR 3.1 in the suggestion and in the Light and Balanced profiles on an RX 6000 of 8 GB
+    /// or less; other cards keep the version chosen.
+    #[test]
+    fn fsr_31_is_suggested_on_small_rx_6000_cards_only() {
+        let get = |list: &[(&str, String)], k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        let fsr = |card: &Hardware| {
+            let of = |p| get(&profile(card, p).0, "fsr_version");
+            [get(&recommendation(card), "fsr_version"), of(Profile::Light), of(Profile::Balanced), of(Profile::High), of(Profile::Ps5Pro)]
+        };
+        let old = Some("3.1".to_owned());
+        for (name, gb) in [("AMD Radeon RX 6600", 7.98), ("AMD Radeon RX 6650 XT", 7.98), ("AMD Radeon RX 6500 XT", 3.98)] {
+            assert_eq!(fsr(&hw(name, gb, 1920, 1080, 60)), [old.clone(), old.clone(), old.clone(), None, None], "{name}");
+        }
+        for (name, gb) in [
+            ("AMD Radeon RX 6700 XT", 11.98),
+            ("AMD Radeon RX 7600", 7.98),
+            ("AMD Radeon RX 9060 XT", 7.98),
+            ("NVIDIA GeForce RTX 4060", 7.99),
+            ("NVIDIA RTX 6000 Ada Generation", 47.9),
+            ("AMD Radeon RX 6600", 0.0),
+        ] {
+            assert_eq!(fsr(&hw(name, gb, 1920, 1080, 60)), [None, None, None, None, None], "{name}");
+        }
+    }
+
+    /// The whole suggestion for a Ryzen 5 5600 with an RX 6600 of 8 GB, a 1080p screen.
+    #[test]
+    fn the_suggestion_for_a_ryzen_5_5600_and_an_rx_6600() {
+        let mut pc = hw("AMD Radeon RX 6600", 7.98, 1920, 1080, 60);
+        (pc.cpu, pc.threads) = ("AMD Ryzen 5 5600 6-Core Processor".into(), 12);
+        let ours = recommendation(&pc);
+        let get = |k: &str| ours.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        for (key, want) in [
+            ("upscaler", "fsr balanced"),
+            ("fsr_version", "3.1"),
+            ("frame_rate", "30"),
+            ("even_pacing", "on"),
+            ("texture_detail", "1 level down"),
+            ("console", "series-s"),
+            ("stream_budget", "default"),
+            ("frame_generation", "off"),
+            ("pipelines_all", "off"),
+        ] {
+            assert_eq!(get(key), Some(want), "{key}");
+        }
+    }
+
+    #[test]
+    fn even_pacing_is_suggested_on_the_two_lowest_tiers_only() {
+        let even = |gpu: &str, gb: f64| recommendation(&hw(gpu, gb, 1920, 1080, 60)).iter().any(|(k, v)| *k == "even_pacing" && v == "on");
+        assert!(even("AMD Radeon RX 6600", 7.98) && even("NVIDIA GeForce RTX 3060", 12.0) && even("AMD Radeon RX 6500 XT", 3.98));
+        assert!(!even("AMD Radeon RX 6700 XT", 11.98) && !even("AMD Radeon RX 7800 XT", 15.98));
+    }
+
     /// The suggestion's sharpening at 0.5 and motion blur off, on every card.
     #[test]
     fn the_suggestion_sharpens_and_turns_motion_blur_off_on_every_card() {
@@ -1355,7 +1435,7 @@ mod tests {
         let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165));
         assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr quality", "60", "full", "series-x", "default", "20", "0.5", "on", "on"]);
         let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "1 level down", "series-s", "default", "default", "off", "0.5", "off", "newest"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "1 level down", "series-s", "default", "default", "off", "on", "0.5", "off", "newest"]);
         // 1.9: DLSS 3.7.20 on RTX 20 and 30 cards, HDR as Windows has it on the main monitor.
         let pick = |r: &[(&str, String)], k: &str| r.iter().find(|x| x.0 == k).map(|x| x.1.clone());
         assert_eq!(pick(&recommendation(&hw("NVIDIA GeForce RTX 3070", 8.0, 1920, 1080, 60)), "dlss_version").as_deref(), Some("3.7.20"));
@@ -1393,7 +1473,7 @@ mod tests {
         assert_eq!((r[0].1.as_str(), r[1].1.as_str()), ("monitor", "dlss balanced"));
         // 1366x768 is in no list: its own size (1.7.2), a 768-line output.
         let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr balanced", "30", "2 levels down", "series-s", "default", "default", "off", "0.5", "off"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr balanced", "30", "2 levels down", "series-s", "default", "default", "off", "on", "0.5", "off"]);
         // 2560x1600 (16:10) with an unknown card of 12 GB: the middle tier, Series X, the card's
         // own texture detail, the title's texture upgrades, frame generation left as chosen; the
         // sharpening, and the two texture switches of an AMD card of 12 GB.
