@@ -1192,7 +1192,7 @@ fn the_water_copy_has_its_own_memory_by_default_and_the_variables_win() {
     assert_eq!(formats_named(Some("none"), &[26]), Vec::<i32>::new());
 }
 
-/// `CLANCY_ALIAS_PACK_BEST` (off; `1` turns it on): where members overlap wherever the title has
+/// `CLANCY_ALIAS_PACK_BEST` (on; `0` turns it off): where members overlap wherever the title has
 /// them share any of their pages ([`share_min`] under 1: cards under 10 GiB, or a budget named
 /// under that), the layout is also
 /// packed asking more of each pair ([`PACK_TRIES`]), and the packing whose heaps come to the
@@ -1201,8 +1201,8 @@ fn the_water_copy_has_its_own_memory_by_default_and_the_variables_win() {
 /// are packed largest member first at the lowest offset that fits, which is not the least they
 /// could come to: in the debug lines of four layouts (8 GB and 16 GB cards, 1080p and 1440p),
 /// asking a quarter of the pages packed 3.5 to 4.8% under asking any (498 MB against 516,
-/// 1102 against 1129 at a tenth, 1107 against 1158, 1977 against 2076). Not yet measured in a
-/// run: off until it has been on an 8 GB card's limits.
+/// 1102 against 1129 at a tenth, 1107 against 1158, 1977 against 2076). On here since
+/// the smallest packing is never larger than the one without it; not yet measured in a run.
 fn pack_best() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1215,7 +1215,7 @@ fn pack_best() -> bool {
 }
 
 fn pack_best_asked(var: Option<&str>) -> bool {
-    var.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    !var.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// The parts of the smaller one's pages [`pack_best`] also asks for an overlap.
@@ -1249,11 +1249,11 @@ fn may_overlap(part: f64, need: f64, floor: f64) -> bool {
 
 #[test]
 fn packing_again_lets_overlap_only_pairs_the_title_shares_and_keeps_the_smallest() {
-    assert!(!pack_best_asked(None));
-    for off in ["", "0", "off", "no", "2"] {
+    assert!(pack_best_asked(None));
+    for off in ["0", " off ", "FALSE", "no"] {
         assert!(!pack_best_asked(Some(off)), "{off:?}");
     }
-    for on in ["1", " on ", "TRUE", "yes"] {
+    for on in ["", "1", " on ", "TRUE", "yes"] {
         assert!(pack_best_asked(Some(on)), "{on:?}");
     }
     // Any page shared (cards under 10 GiB): packed again at each part above it; all pages: once.
